@@ -1,0 +1,3022 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>과학실험 대시보드</title>
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Chart.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <!-- html2canvas CDN (전체 화면 PNG 저장용) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+
+  <!-- ===== 태블릿(WebUSB)·PC(Web Serial) 공용 연결 — head에 이 스크립트를 그대로 포함할 것 ===== -->
+<script>
+// 안드로이드 태블릿(갤럭시 탭 등)용 USB 시리얼: WebUSB 로 이지메이커 보드(CH340 칩, 또는 CDC-ACM 보드)를 직접 열어
+// Web Serial 의 포트와 같은 모양(open·close·readable·writable·setSignals)으로 돌려준다.
+// 안드로이드 Chrome 은 Web Serial 이 없거나(147 이하), 있어도 USB 보드를 목록에 보여 주지 않으므로 이 길을 쓴다.
+// CH340 설정 순서는 usb-serial-for-android(MIT)의 Ch34xSerialDriver 와 리눅스 ch341 드라이버를 따랐다.
+(function () {
+  if (window.ezUsbSerial) return;
+  var CH34X = 0x1a86;
+  var FILTERS = [{ vendorId: CH34X }, { vendorId: 0x2341 }, { vendorId: 0x2a03 }, { vendorId: 0x1b4f }, { classCode: 0x02 }, { classCode: 0x0a }];
+  var android = /Android/i.test(navigator.userAgent || "");
+
+  function UsbPort(dev) { this.dev = dev; this._r = null; this._w = null; this._open = false; this._dtr = false; this._rts = false; }
+  UsbPort.prototype.getInfo = function () { return { usbVendorId: this.dev.vendorId, usbProductId: this.dev.productId }; };
+
+  UsbPort.prototype._vendorOut = function (req, val, idx) { return this.dev.controlTransferOut({ requestType: "vendor", recipient: "device", request: req, value: val & 0xffff, index: idx & 0xffff }); };
+  UsbPort.prototype._vendorIn = function (req, val, idx) { return this.dev.controlTransferIn({ requestType: "vendor", recipient: "device", request: req, value: val, index: idx }, 2); };
+  UsbPort.prototype._classOut = function (req, val, data) { return this.dev.controlTransferOut({ requestType: "class", recipient: "interface", request: req, value: val, index: this.ctrlIf }, data); };
+
+  UsbPort.prototype._chBaud = function (baud) {
+    var factor, div;
+    if (baud === 921600) { div = 7; factor = 0xf300; }
+    else {
+      factor = Math.floor(1532620800 / baud); div = 3;
+      while (factor > 0xfff0 && div > 0) { factor >>= 3; div--; }
+      if (factor > 0xfff0) throw new Error("unsupported baud rate " + baud);
+      factor = 0x10000 - factor;
+    }
+    div |= 0x80;
+    var self = this;
+    return this._vendorOut(0x9a, 0x1312, (factor & 0xff00) | div).then(function () { return self._vendorOut(0x9a, 0x0f2c, factor & 0xff); });
+  };
+
+  UsbPort.prototype.open = async function (opt) {
+    if (this._open) throw new DOMException("The port is already open.", "InvalidStateError");
+    var d = this.dev, baud = (opt && opt.baudRate) || 9600;
+    if (!d.opened) await d.open();
+    if (d.configuration === null) await d.selectConfiguration(1);
+    var ifs = d.configuration.interfaces, dataIf = null, ctrlIf = null;
+    this.ch = d.vendorId === CH34X;
+    for (var i = 0; i < ifs.length; i++) {
+      var a = ifs[i].alternates[0];
+      if (a.interfaceClass === 0x02) ctrlIf = ifs[i].interfaceNumber;
+      var hasBulk = a.endpoints.some(function (e) { return e.type === "bulk"; });
+      if (hasBulk && dataIf === null && (this.ch || a.interfaceClass === 0x0a || a.interfaceClass === 0xff)) dataIf = ifs[i];
+    }
+    if (!dataIf) throw new DOMException("No serial interface on this USB device.", "NotFoundError");
+    this.ctrlIf = ctrlIf === null ? dataIf.interfaceNumber : ctrlIf;
+    var eps = dataIf.alternates[0].endpoints;
+    this.epIn = eps.filter(function (e) { return e.type === "bulk" && e.direction === "in"; })[0];
+    this.epOut = eps.filter(function (e) { return e.type === "bulk" && e.direction === "out"; })[0];
+    try {
+      if (ctrlIf !== null && ctrlIf !== dataIf.interfaceNumber) await d.claimInterface(ctrlIf);
+      await d.claimInterface(dataIf.interfaceNumber);
+    } catch (e) { var err = new DOMException("Failed to open serial port.", "InvalidStateError"); err.cause = e; throw err; }
+    this._claimed = [dataIf.interfaceNumber].concat(ctrlIf !== null && ctrlIf !== dataIf.interfaceNumber ? [ctrlIf] : []);
+    if (this.ch) {
+      await this._vendorIn(0x5f, 0, 0);
+      await this._vendorOut(0xa1, 0, 0);
+      await this._chBaud(baud);
+      await this._vendorIn(0x95, 0x2518, 0);
+      await this._vendorOut(0x9a, 0x2518, 0xc3); // 8N1, 받기·보내기 켜기
+      await this._vendorIn(0x95, 0x0706, 0);
+      await this._vendorOut(0xa1, 0x501f, 0xd90a);
+      await this._chBaud(baud);
+    } else {
+      var lc = new Uint8Array([baud & 0xff, (baud >> 8) & 0xff, (baud >> 16) & 0xff, (baud >> 24) & 0xff, 0, 0, 8]);
+      try { await this._classOut(0x20, 0, lc); } catch (e) { }
+    }
+    this._open = true;
+    await this.setSignals({ dataTerminalReady: true, requestToSend: true });
+  };
+
+  UsbPort.prototype.setSignals = async function (s) {
+    if (!this._open) throw new DOMException("The port is closed.", "InvalidStateError");
+    if (s && "dataTerminalReady" in s) this._dtr = !!s.dataTerminalReady;
+    if (s && "requestToSend" in s) this._rts = !!s.requestToSend;
+    if (this.ch) await this._vendorOut(0xa4, ~((this._dtr ? 0x20 : 0) | (this._rts ? 0x40 : 0)), 0);
+    else { try { await this._classOut(0x22, (this._dtr ? 1 : 0) | (this._rts ? 2 : 0)); } catch (e) { } }
+  };
+  UsbPort.prototype.getSignals = async function () { return { dataCarrierDetect: false, clearToSend: false, ringIndicator: false, dataSetReady: false }; };
+
+  Object.defineProperty(UsbPort.prototype, "readable", { get: function () {
+    if (!this._open) return null;
+    if (this._r) return this._r;
+    var self = this, stopped = false, n = this.epIn.endpointNumber, size = this.epIn.packetSize || 64;
+    var rs = new ReadableStream({
+      pull: async function (ctl) {
+        while (!stopped) {
+          var r;
+          try { r = await self.dev.transferIn(n, size); }
+          catch (e) { if (stopped || !self._open) { try { ctl.close(); } catch (x) { } if (self._r === rs) self._r = null; return; } throw e; }
+          if (r.status === "stall") { try { await self.dev.clearHalt("in", n); } catch (x) { } continue; }
+          if (r.data && r.data.byteLength) { ctl.enqueue(new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength).slice()); return; }
+        }
+      },
+      cancel: function () { stopped = true; if (self._r === rs) self._r = null; }
+    }, { highWaterMark: 0 });
+    rs._stop = function () { stopped = true; };
+    return (this._r = rs);
+  } });
+
+  Object.defineProperty(UsbPort.prototype, "writable", { get: function () {
+    if (!this._open) return null;
+    if (this._w) return this._w;
+    var self = this, n = this.epOut.endpointNumber;
+    var ws = new WritableStream({
+      write: async function (chunk) {
+        var buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk.buffer ? chunk.buffer : chunk);
+        for (var o = 0; o < buf.length; o += 64) await self.dev.transferOut(n, buf.subarray(o, o + 64));
+      },
+      close: function () { if (self._w === ws) self._w = null; },
+      abort: function () { if (self._w === ws) self._w = null; }
+    });
+    return (this._w = ws);
+  } });
+
+  UsbPort.prototype.close = async function () {
+    if (!this._open) return;
+    if (this._r && this._r._stop) this._r._stop();
+    try { await this.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (e) { }
+    this._open = false; this._r = null; this._w = null;
+    var d = this.dev;
+    for (var i = 0; i < (this._claimed || []).length; i++) { try { await d.releaseInterface(this._claimed[i]); } catch (e) { } }
+    try { await d.close(); } catch (e) { }
+  };
+  UsbPort.prototype.forget = function () { return this.dev.forget ? this.dev.forget() : Promise.resolve(); };
+
+  var ports = [];
+  function wrap(dev) { for (var i = 0; i < ports.length; i++) if (ports[i].dev === dev) return ports[i]; var p = new UsbPort(dev); ports.push(p); return p; }
+
+  window.ezUsbSerial = {
+    // 이 기기에서 WebUSB 길을 써야 하는가: 안드로이드이거나, Web Serial 이 아예 없을 때
+    shouldUse: function () { return !!navigator.usb && (android || !navigator.serial); },
+    android: android,
+    requestPort: function () {
+      return navigator.usb.requestDevice({ filters: FILTERS }).then(wrap, function (e) {
+        if (e && e.name === "NotFoundError") throw new DOMException("No port selected by the user.", "NotFoundError");
+        throw e;
+      });
+    },
+    getPorts: function () { return navigator.usb.getDevices().then(function (ds) { return ds.map(wrap); }); }
+  };
+})();
+// ezRequestSerialPort(): 태블릿(갤럭시 탭의 '데스크톱 사이트' 모드 포함)은 WebUSB, 그 밖은 Web Serial 로 보드를 고른다.
+// 리눅스 계열에서 Web Serial 목록에 보드가 없었으면 다음 클릭부터 WebUSB 로 찾는다.
+(function () {
+  var UA = navigator.userAgent || "", UAP = (navigator.userAgentData && navigator.userAgentData.platform) || "";
+  var tablet = /Android/i.test(UA) || /Android/i.test(UAP) || (/Linux/i.test(UA) && !/CrOS/i.test(UA) && navigator.maxTouchPoints > 1);
+  var linuxLike = /Linux|Android/i.test(UA) && !/CrOS/i.test(UA);
+  var usbNext = false;
+  var RETRY = /^ko/.test(document.documentElement.lang || "")
+    ? "보드가 목록에 없었다면 버튼을 한 번 더 누르세요. 이번에는 USB 방식으로 찾습니다."
+    : "If the board was not in the list, tap the button once more. This time it will search over USB.";
+  window.ezRequestSerialPort = function () {
+    if (navigator.usb && window.ezUsbSerial && (tablet || !navigator.serial || usbNext)) return window.ezUsbSerial.requestPort();
+    return navigator.serial.requestPort().catch(function (e) {
+      if (e && e.name === "NotFoundError" && linuxLike && navigator.usb) { usbNext = true; alert(RETRY); }
+      throw e;
+    });
+  };
+})();
+</script>
+
+  <style>
+    /* ===== 밝은 교실 테마 CSS 변수 및 기본 타이포그래피 (최소 16px 준수) ===== */
+    :root {
+      --bg: #eef2f7;
+      --card: #ffffff;
+      --text: #1a2433;
+      --text-sub: #4b5a6e;
+      --text-muted: #8595a8;
+      --border: #dde4ec;
+      --primary: #2c6cb5;
+      --primary-bg: #e7eef7;
+      --secondary: #158585;
+      --accent: #b45f1a;
+      --ok: #2b9457;
+      --warn: #cc4a45;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: 'Pretendard', 'Noto Sans KR', 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 카드 공통 스타일 */
+    .sci-card {
+      background-color: var(--card);
+      border: 1.5px solid var(--border);
+      border-radius: 14px;
+      box-shadow: 0 1px 3px rgba(20, 35, 60, 0.06), 0 10px 24px -18px rgba(20, 35, 60, 0.3);
+    }
+
+    /* 작은 요소 라운드 9px */
+    .sci-pill, .sci-btn, .sci-input {
+      border-radius: 9px;
+      font-size: 16px;
+      line-height: 1.5;
+    }
+
+    .sci-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      font-weight: 600;
+      border: 1.5px solid var(--border);
+      background-color: #ffffff;
+      color: var(--text);
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .sci-btn:hover:not(:disabled) {
+      background-color: #f4f7fb;
+      border-color: #c2cedb;
+    }
+
+    .sci-btn:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    .sci-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .sci-btn-primary {
+      background-color: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+
+    .sci-btn-primary:hover:not(:disabled) {
+      background-color: #235896;
+      border-color: #235896;
+    }
+
+    .sci-btn-ok {
+      background-color: var(--ok);
+      border-color: var(--ok);
+      color: #ffffff;
+    }
+
+    .sci-btn-ok:hover:not(:disabled) {
+      background-color: #237a47;
+      border-color: #237a47;
+    }
+
+    .sci-btn-warn {
+      background-color: var(--warn);
+      border-color: var(--warn);
+      color: #ffffff;
+    }
+
+    .sci-btn-warn:hover:not(:disabled) {
+      background-color: #b03b36;
+      border-color: #b03b36;
+    }
+
+    .sci-btn-soft {
+      background-color: var(--primary-bg);
+      border-color: #c7d9ee;
+      color: var(--primary);
+    }
+
+    .sci-btn-soft:hover:not(:disabled) {
+      background-color: #d8e5f5;
+    }
+
+    .sci-input {
+      border: 1.5px solid var(--border);
+      background-color: #ffffff;
+      color: var(--text);
+      padding: 7px 10px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .sci-input:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(44, 108, 181, 0.15);
+    }
+
+    .sci-input:disabled {
+      background-color: #f3f6fa;
+      color: var(--text-muted);
+    }
+
+    /* 태블릿 음수 부호 토글(±) 버튼 */
+    .sign-toggle-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 40px;
+      height: 40px;
+      border-radius: 9px;
+      border: 1.5px solid var(--border);
+      background-color: var(--primary-bg);
+      color: var(--primary);
+      font-weight: 700;
+      font-size: 18px;
+      cursor: pointer;
+      user-select: none;
+      transition: background-color 0.15s ease, transform 0.1s ease;
+      flex-shrink: 0;
+    }
+
+    .sign-toggle-btn:hover:not(:disabled) {
+      background-color: #d4e3f5;
+    }
+
+    .sign-toggle-btn:active:not(:disabled) {
+      transform: scale(0.95);
+    }
+
+    .sign-toggle-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    /* 토글 스위치 */
+    .toggle-switch {
+      position: relative;
+      display: inline-block;
+      width: 48px;
+      height: 28px;
+      flex-shrink: 0;
+    }
+
+    .toggle-switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background-color: #cbd5e1;
+      border-radius: 999px;
+      transition: 0.2s;
+    }
+
+    .toggle-slider:before {
+      position: absolute;
+      content: "";
+      height: 22px;
+      width: 22px;
+      left: 3px;
+      bottom: 3px;
+      background-color: #ffffff;
+      border-radius: 50%;
+      transition: 0.2s;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+    }
+
+    .toggle-switch input:checked + .toggle-slider {
+      background-color: var(--primary);
+    }
+
+    .toggle-switch input:checked + .toggle-slider:before {
+      transform: translateX(20px);
+    }
+
+    /* SVG 게이지 부드러운 애니메이션 */
+    .gauge-smooth {
+      transition: all 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    /* 농도 채움 게이지 기포 상승 애니메이션 */
+    @keyframes bubbleRise {
+      0% {
+        transform: translateY(0px);
+        opacity: 0.85;
+      }
+      80% {
+        opacity: 0.7;
+      }
+      100% {
+        transform: translateY(-48px);
+        opacity: 0;
+      }
+    }
+
+    .bubble-anim-1 {
+      animation: bubbleRise 2.4s infinite ease-in;
+    }
+    .bubble-anim-2 {
+      animation: bubbleRise 3.1s infinite ease-in 0.8s;
+    }
+    .bubble-anim-3 {
+      animation: bubbleRise 2.7s infinite ease-in 1.5s;
+    }
+
+    /* 시간 탐색 바 (이중 핸들 레인지 슬라이더) */
+    .dual-range-wrap {
+      position: relative;
+      height: 32px;
+      display: flex;
+      align-items: center;
+    }
+
+    .dual-range-track {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 8px;
+      border-radius: 999px;
+      background: #dde4ec;
+    }
+
+    .dual-range-fill {
+      position: absolute;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--primary);
+    }
+
+    .dual-range-input {
+      position: absolute;
+      width: 100%;
+      pointer-events: none;
+      -webkit-appearance: none;
+      appearance: none;
+      background: transparent;
+      margin: 0;
+      height: 32px;
+    }
+
+    .dual-range-input::-webkit-slider-thumb {
+      pointer-events: auto;
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 3px solid var(--primary);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+      cursor: pointer;
+    }
+
+    .dual-range-input::-moz-range-thumb {
+      pointer-events: auto;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 3px solid var(--primary);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+      cursor: pointer;
+    }
+
+    /* 그래프 전체 화면 확대 모드 */
+    .graph-fullscreen {
+      position: fixed !important;
+      inset: 14px !important;
+      z-index: 60 !important;
+      margin: 0 !important;
+      display: flex !important;
+      flex-direction: column !important;
+      background: #ffffff !important;
+      box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.45) !important;
+    }
+
+    .graph-fullscreen .chart-canvas-box {
+      flex: 1 1 auto !important;
+      height: auto !important;
+      min-height: 320px !important;
+    }
+
+    /* 숫자 고정폭 */
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 인쇄 / PDF 저장 전용 스타일: 현재 대시보드 화면을 그대로 깔끔하게 인쇄 */
+    @media print {
+      body {
+        background: #ffffff !important;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      header {
+        position: static !important;
+        box-shadow: none !important;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .sci-card {
+        box-shadow: none !important;
+        break-inside: avoid;
+      }
+      #toastContainer {
+        display: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- 알림 토스트 컨테이너 (alert() 대체용) -->
+  <div id="toastContainer" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none"></div>
+
+  <!-- 미지원 브라우저 안내 배너 (Chrome/Edge 전용 안내) -->
+  <div id="browserWarningBanner" class="hidden bg-amber-50 border-b-2 border-amber-300 px-4 py-3 text-amber-950">
+    <div class="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2 font-semibold text-base">
+        <span>⚠️</span>
+        <span>이 브라우저는 Web Serial / WebUSB 유선 센서 연결을 지원하지 않습니다. <strong>PC Chrome / Edge</strong> 또는 <strong>안드로이드 태블릿 Chrome</strong>을 사용해 주세요. (데모 모드는 현재 브라우저에서도 바로 실행할 수 있습니다.)</span>
+      </div>
+      <button type="button" onclick="document.getElementById('browserWarningBanner').classList.add('hidden')" class="sci-btn text-base py-1 px-3">닫기</button>
+    </div>
+  </div>
+
+  <!-- ===== [상단 헤더 바] x=0, y=0, w=12, h=1 (화면 맨 위 전체 폭 고정) ===== -->
+  <header class="sticky top-0 z-40 bg-white/95 backdrop-blur border-b-2 border-[var(--border)] shadow-sm">
+    <div class="max-w-[1600px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <!-- 좌측: 제목 및 연결 상태 배지 -->
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-10 h-10 rounded-[9px] bg-[var(--primary)] text-white flex items-center justify-center font-bold text-xl shadow-sm">
+            🔬
+          </div>
+          <h1 class="text-xl sm:text-2xl font-extrabold tracking-tight text-[var(--text)]">과학실험 대시보드</h1>
+        </div>
+
+        <!-- 연결 상태 배지 -->
+        <span id="headerStatusBadge" class="sci-pill inline-flex items-center gap-2 px-3.5 py-1.5 font-bold text-base bg-slate-100 text-[var(--text-sub)] border border-[var(--border)]">
+          <span id="headerStatusDot" class="w-3 h-3 rounded-full bg-slate-400"></span>
+          <span id="headerStatusText">연결 안 됨</span>
+        </span>
+      </div>
+
+      <!-- 우측: 데모 데이터 / 장치 연결 / 시작·일시정지 / 인쇄 / 이미지 저장 / PDF 저장 -->
+      <div class="flex flex-wrap items-center gap-2 no-print">
+        <button type="button" id="btnDemoMode" class="sci-btn sci-btn-soft" title="실제 센서 없이 가상 실험 데이터 생성">
+          <span>🧪</span>
+          <span id="btnDemoText">데모 모드</span>
+        </button>
+
+        <button type="button" id="btnHeaderConnect" class="sci-btn sci-btn-primary">
+          <span>🔌</span>
+          <span id="btnHeaderConnectText">장치 연결</span>
+        </button>
+
+        <button type="button" id="btnHeaderStart" class="sci-btn sci-btn-ok" disabled>
+          <span>▶</span>
+          <span id="btnHeaderStartText">시작</span>
+        </button>
+
+        <div class="h-7 w-[1.5px] bg-[var(--border)] mx-1 hidden sm:block"></div>
+
+        <button type="button" id="btnPrint" class="sci-btn" title="현재 대시보드 화면 전체 인쇄">
+          <span>🖨</span>
+          <span>인쇄</span>
+        </button>
+
+        <button type="button" id="btnSaveImage" class="sci-btn" title="현재 대시보드 화면 전체를 PNG 이미지로 저장">
+          <span>🖼</span>
+          <span>이미지 저장</span>
+        </button>
+
+        <button type="button" id="btnSavePdf" class="sci-btn" title="인쇄 창에서 'PDF로 저장' 선택">
+          <span>📄</span>
+          <span>PDF 저장</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ===== 메인 12열 그리드 대시보드 컨테이너 ===== -->
+  <main id="dashboardRoot" class="max-w-[1600px] mx-auto p-4 grid grid-cols-12 gap-4">
+
+    <!-- 1. [장치 연결 패널] x=0, y=1, w=3, h=2 -->
+    <section class="sci-card col-span-12 lg:col-span-3 p-4 flex flex-col justify-between gap-3">
+      <div>
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <h2 class="text-lg font-bold text-[var(--text)] flex items-center gap-2">
+            <span>🔌</span>
+            <span>장치 연결</span>
+          </h2>
+          <span class="sci-pill px-2.5 py-0.5 text-base font-semibold bg-[var(--primary-bg)] text-[var(--primary)]">115200 bps</span>
+        </div>
+        <p class="text-base text-[var(--text-sub)] mb-3">
+          이지메이커 보드 USB 연결 (Chrome / Edge 권장)
+        </p>
+
+        <!-- 연결 버튼 영역: 연결 전 [＋ 장치 연결], 연결 후 [＋ 장치 추가] + [❌ 연결 해제] -->
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" id="btnConnect" class="sci-btn sci-btn-primary flex-1">
+            <span id="btnConnectLabel">＋ 장치 연결</span>
+          </button>
+          <button type="button" id="btnAddDevice" class="sci-btn sci-btn-soft hidden">
+            <span>＋ 장치 추가</span>
+          </button>
+          <button type="button" id="btnDisconnectAll" class="sci-btn sci-btn-warn hidden">
+            <span>❌ 연결 해제</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 연결된 장치 목록 -->
+      <div class="mt-2">
+        <div class="text-base font-semibold text-[var(--text-sub)] mb-1.5">연결된 장치 목록</div>
+        <div id="connectedDeviceList" class="flex flex-col gap-2 min-h-[54px] max-h-[140px] overflow-y-auto pr-1">
+          <div class="sci-pill border border-dashed border-[var(--border)] px-3 py-2.5 text-base text-[var(--text-muted)] text-center">
+            연결된 장치가 없습니다
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. [측정 제어 패널] x=3, y=1, w=4, h=2 -->
+    <section class="sci-card col-span-12 lg:col-span-4 p-4 flex flex-col justify-between gap-3">
+      <div>
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <h2 class="text-lg font-bold text-[var(--text)] flex items-center gap-2">
+            <span>⏱</span>
+            <span>측정 제어</span>
+          </h2>
+          <span id="sampleCounterBadge" class="sci-pill px-3 py-0.5 text-base font-bold bg-slate-100 text-[var(--text-sub)] tabular-nums">
+            수집 0개
+          </span>
+        </div>
+
+        <!-- 시작 / 일시정지 / 초기화 버튼 -->
+        <div class="grid grid-cols-3 gap-2 mb-3">
+          <button type="button" id="btnStart" class="sci-btn sci-btn-ok w-full" disabled>
+            <span>▶ 시작</span>
+          </button>
+          <button type="button" id="btnPause" class="sci-btn w-full" disabled>
+            <span>⏸ 일시정지</span>
+          </button>
+          <button type="button" id="btnReset" class="sci-btn w-full">
+            <span>↺ 초기화</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 측정 주기 입력 (항상 양수이므로 ± 버튼 없음, 0.01초 단위까지 입력 가능) -->
+      <div class="bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] p-3 flex flex-wrap items-center justify-between gap-3">
+        <label for="samplingIntervalInput" class="text-base font-bold text-[var(--text)]">
+          측정 주기 (초)
+        </label>
+        <div class="flex items-center gap-2">
+          <input
+            type="number"
+            id="samplingIntervalInput"
+            class="sci-input w-28 text-right font-bold tabular-nums"
+            step="0.01"
+            min="0.01"
+            value="0.50"
+          />
+          <span class="text-base font-semibold text-[var(--text-sub)]">초 (최소 0.01)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. [표시 데이터 선택 패널] x=7, y=1, w=5, h=2 (12열 완성을 위해 w=5 배치) -->
+    <section class="sci-card col-span-12 lg:col-span-5 p-4 flex flex-col justify-between gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--text)] flex items-center gap-2">
+            <span>🎛</span>
+            <span>표시 데이터 선택 · 환경변수 지정</span>
+          </h2>
+          <p class="text-base text-[var(--text-sub)]">
+            토글로 표시 여부를 선택하고, <strong>✎</strong> 버튼으로 이름·단위·게이지·색상을 지정하세요.
+          </p>
+        </div>
+        <button type="button" id="btnResetChannels" class="sci-btn text-base py-1.5 px-3" title="8개 기본 센서 설정으로 복원">
+          <span>기본값 복원</span>
+        </button>
+      </div>
+
+      <!-- 채널 목록 그리드 -->
+      <div id="channelSelectorGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-1 max-h-[210px] overflow-y-auto pr-1">
+        <!-- JS로 동적 렌더링 -->
+      </div>
+    </section>
+
+    <!-- 4. [실시간 값 카드 영역] w=12 -->
+    <section class="col-span-12">
+      <div id="valueCardsGrid" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
+        <!-- 활성화된 채널의 SVG 게이지 값 카드 렌더링 -->
+      </div>
+    </section>
+
+    <!-- 5. [라인 그래프 제어 패널] w=12 (배치된 모든 라인 그래프 ①②③ 동시 제어) -->
+    <section class="sci-card col-span-12 p-4 flex flex-col gap-4">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+        <div class="flex items-center gap-2">
+          <h2 class="text-lg font-bold text-[var(--text)]">📈 라인 그래프 제어 패널</h2>
+          <span class="text-base text-[var(--text-sub)]">(그래프 ① · ② · ③ 동시 적용)</span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-4">
+          <!-- 평균선 표시 토글 -->
+          <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
+            <span class="text-base font-bold text-[var(--text)]">평균선 표시</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="chkShowMean" />
+              <span class="toggle-slider"></span>
+            </span>
+          </label>
+
+          <!-- 다중 축 토글 -->
+          <label class="inline-flex items-center gap-2.5 cursor-pointer select-none">
+            <span class="text-base font-bold text-[var(--text)]">다중 축</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="chkMultiAxis" />
+              <span class="toggle-slider"></span>
+            </span>
+          </label>
+
+          <!-- 다중 축 활성 시 축 추가 버튼 (최대 4개, 활성 센서 수 이하) -->
+          <button type="button" id="btnAddAxis" class="sci-btn sci-btn-soft hidden">
+            <span>＋ 축 추가</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Y축 설정 영역 (단일 축 또는 다중 축 ①~④ 개별 설정) & X축 표시 갯수 -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        <!-- Y축 범위 설정 리스트 -->
+        <div id="yAxisConfigContainer" class="xl:col-span-8 flex flex-col gap-2.5">
+          <!-- JS로 단일 축 또는 Y축 ①, ②, ③, ④ 설정 행 렌더링 -->
+        </div>
+
+        <!-- X축 표시 갯수 슬라이더 (10~500, 항상 양수이므로 ± 버튼 없음) -->
+        <div class="xl:col-span-4 bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] p-3.5 flex flex-col gap-2">
+          <div class="flex items-center justify-between gap-2">
+            <label for="xWindowSlider" class="text-base font-bold text-[var(--text)]">X축 표시 갯수</label>
+            <div class="flex items-center gap-1.5">
+              <input
+                type="number"
+                id="xWindowNumber"
+                class="sci-input w-24 text-right font-bold tabular-nums py-1"
+                min="10"
+                max="500"
+                value="60"
+              />
+              <span class="text-base font-semibold text-[var(--text-sub)]">개</span>
+            </div>
+          </div>
+          <input
+            type="range"
+            id="xWindowSlider"
+            min="10"
+            max="500"
+            value="60"
+            class="w-full accent-[var(--primary)] cursor-pointer h-3"
+          />
+          <div class="flex justify-between text-base text-[var(--text-muted)] font-semibold">
+            <span>10개</span>
+            <span>250개</span>
+            <span>500개</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 그래프 표시 선택: 센서별 선 표시/숨김 칩 + 축 번호 배지 클릭 전환 -->
+      <div class="border-t border-[var(--border)] pt-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <span class="text-base font-bold text-[var(--text)]">그래프 표시 선택</span>
+          <span id="axisChipHint" class="text-base text-[var(--text-sub)]">
+            칩 본체 클릭: 선 표시/숨김 · 다중 축 활성 시 번호(①②③④) 클릭: 연결 축 변경
+          </span>
+        </div>
+        <div id="graphSensorChips" class="flex flex-wrap items-center gap-2.5">
+          <!-- JS로 센서 칩 렌더링 -->
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. [라인 그래프 ① 실시간] w=12 -->
+    <section id="graphCard0" class="sci-card col-span-12 p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--text)]">📊 라인 그래프 ① · 실시간 센서 변화</h2>
+          <p class="text-base text-[var(--text-sub)]">시간에 따른 각 채널의 실시간 측정값 추이</p>
+        </div>
+        <!-- 공통 도구: 그래프 이미지 저장 / 이미지 복사 / 전체 확대·축소 -->
+        <div class="flex items-center gap-2 no-print">
+          <button type="button" onclick="saveChartPng(0)" class="sci-btn" title="그래프 이미지 저장 (PNG)">
+            <span>🖼</span>
+            <span class="hidden sm:inline">이미지 저장</span>
+          </button>
+          <button type="button" onclick="copyChartPng(0)" class="sci-btn" title="그래프 이미지 클립보드 복사">
+            <span>📋</span>
+            <span class="hidden sm:inline">이미지 복사</span>
+          </button>
+          <button type="button" onclick="toggleGraphFullscreen(0)" id="btnFullscreen0" class="sci-btn" title="전체 확대/축소">
+            <span>⛶</span>
+            <span class="hidden sm:inline">확대</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 차트 캔버스 영역 -->
+      <div class="chart-canvas-box relative w-full h-[340px]">
+        <canvas id="lineChart0"></canvas>
+      </div>
+
+      <!-- 시간 탐색 바 ① (그래프 바로 아래 배치, 보는 구간은 ①②③ 공유) -->
+      <div id="scrubberBox0" class="bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] px-3.5 py-2.5 flex flex-col md:flex-row md:items-center gap-3">
+        <!-- JS로 동기화 렌더링 -->
+      </div>
+    </section>
+
+    <!-- 7. [라인 그래프 ② 이동평균 추세] w=6 -->
+    <section id="graphCard1" class="sci-card col-span-12 lg:col-span-6 p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--text)]">📉 라인 그래프 ② · 이동 평균 추세 (5구간)</h2>
+          <p class="text-base text-[var(--text-sub)]">노이즈를 줄인 5개 샘플 이동 평균 곡선</p>
+        </div>
+        <div class="flex items-center gap-2 no-print">
+          <button type="button" onclick="saveChartPng(1)" class="sci-btn" title="그래프 이미지 저장 (PNG)">
+            <span>🖼</span>
+          </button>
+          <button type="button" onclick="copyChartPng(1)" class="sci-btn" title="그래프 이미지 클립보드 복사">
+            <span>📋</span>
+          </button>
+          <button type="button" onclick="toggleGraphFullscreen(1)" id="btnFullscreen1" class="sci-btn" title="전체 확대/축소">
+            <span>⛶</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="chart-canvas-box relative w-full h-[290px]">
+        <canvas id="lineChart1"></canvas>
+      </div>
+
+      <!-- 시간 탐색 바 ② -->
+      <div id="scrubberBox1" class="bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] px-3.5 py-2.5 flex flex-col gap-2">
+        <!-- JS로 동기화 렌더링 -->
+      </div>
+    </section>
+
+    <!-- 8. [라인 그래프 ③ 초기값 대비 변화량 Δ] w=6 -->
+    <section id="graphCard2" class="sci-card col-span-12 lg:col-span-6 p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--text)]">📐 라인 그래프 ③ · 초기값 대비 변화량 (Δ)</h2>
+          <p class="text-base text-[var(--text-sub)]">첫 측정값을 기준(0)으로 한 증감 변화량</p>
+        </div>
+        <div class="flex items-center gap-2 no-print">
+          <button type="button" onclick="saveChartPng(2)" class="sci-btn" title="그래프 이미지 저장 (PNG)">
+            <span>🖼</span>
+          </button>
+          <button type="button" onclick="copyChartPng(2)" class="sci-btn" title="그래프 이미지 클립보드 복사">
+            <span>📋</span>
+          </button>
+          <button type="button" onclick="toggleGraphFullscreen(2)" id="btnFullscreen2" class="sci-btn" title="전체 확대/축소">
+            <span>⛶</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="chart-canvas-box relative w-full h-[290px]">
+        <canvas id="lineChart2"></canvas>
+      </div>
+
+      <!-- 시간 탐색 바 ③ -->
+      <div id="scrubberBox2" class="bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] px-3.5 py-2.5 flex flex-col gap-2">
+        <!-- JS로 동기화 렌더링 -->
+      </div>
+    </section>
+
+    <!-- 9. [통계 요약 패널] w=6 -->
+    <section class="sci-card col-span-12 lg:col-span-6 p-4 flex flex-col gap-3">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-lg font-bold text-[var(--text)]">📋 채널별 통계 요약</h2>
+        <span class="text-base text-[var(--text-sub)]">표시 중인 채널 기준</span>
+      </div>
+
+      <div class="overflow-x-auto border border-[var(--border)] rounded-[9px]">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="bg-[#f7f9fc] border-b border-[var(--border)] text-base font-bold text-[var(--text)]">
+              <th class="py-2.5 px-3">센서 (단위)</th>
+              <th class="py-2.5 px-3 text-right">최솟값</th>
+              <th class="py-2.5 px-3 text-right">최댓값</th>
+              <th class="py-2.5 px-3 text-right">평균</th>
+              <th class="py-2.5 px-3 text-right">표준편차</th>
+            </tr>
+          </thead>
+          <tbody id="statsTableBody" class="divide-y divide-[var(--border)] text-base tabular-nums">
+            <!-- JS로 렌더링 -->
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 10. [산점도 상관관계 분석 패널] w=6 -->
+    <section class="sci-card col-span-12 lg:col-span-6 p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-lg font-bold text-[var(--text)]">🔵 두 변수 산점도 분석</h2>
+        <span id="scatterCorrBadge" class="sci-pill px-3 py-1 bg-[var(--primary-bg)] text-[var(--primary)] font-bold text-base tabular-nums">
+          상관계수 r = -
+        </span>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="flex items-center gap-2">
+          <label for="scatterXSelect" class="text-base font-bold text-[var(--text)] whitespace-nowrap">X축:</label>
+          <select id="scatterXSelect" class="sci-input w-full font-semibold"></select>
+        </div>
+        <div class="flex items-center gap-2">
+          <label for="scatterYSelect" class="text-base font-bold text-[var(--text)] whitespace-nowrap">Y축:</label>
+          <select id="scatterYSelect" class="sci-input w-full font-semibold"></select>
+        </div>
+      </div>
+
+      <div class="relative w-full h-[260px]">
+        <canvas id="scatterChart"></canvas>
+      </div>
+    </section>
+
+    <!-- 11. [데이터 표 패널] w=8 -->
+    <section class="sci-card col-span-12 lg:col-span-8 p-4 flex flex-col gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--text)]">📑 실시간 측정 데이터 표</h2>
+          <p class="text-base text-[var(--text-sub)]">최신 측정 행이 맨 위에 표시됩니다.</p>
+        </div>
+        <button type="button" id="btnExportCsv" class="sci-btn sci-btn-primary no-print">
+          <span>📥</span>
+          <span>CSV 다운로드</span>
+        </button>
+      </div>
+
+      <div class="overflow-auto max-h-[340px] border border-[var(--border)] rounded-[9px]">
+        <table class="w-full text-left border-collapse">
+          <thead id="dataTableHead" class="sticky top-0 z-10 bg-[#f7f9fc] border-b-2 border-[var(--border)] text-base font-bold text-[var(--text)]">
+            <!-- JS로 렌더링 -->
+          </thead>
+          <tbody id="dataTableBody" class="divide-y divide-[var(--border)] text-base tabular-nums">
+            <tr>
+              <td colspan="9" class="py-8 text-center text-[var(--text-muted)]">
+                아직 측정된 데이터가 없습니다. 장치를 연결하거나 상단의 [데모 모드]를 눌러 보세요.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 12. [실험 기록 / 메모 패널] w=4 -->
+    <section class="sci-card col-span-12 lg:col-span-4 p-4 flex flex-col gap-3">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-lg font-bold text-[var(--text)]">📝 실험 기록 · 관찰 메모</h2>
+        <span id="memoSaveStatus" class="text-base font-semibold text-[var(--ok)]">자동 저장됨</span>
+      </div>
+      <p class="text-base text-[var(--text-sub)]">
+        실험 가설, 변인 통제, 관찰 결과를 자유롭게 기록하세요. (브라우저 자동 저장)
+      </p>
+      <textarea
+        id="experimentMemo"
+        class="sci-input w-full flex-1 min-h-[260px] resize-y leading-relaxed"
+        placeholder="예) 1. 실험 주제: 온도와 습도 변화에 따른 이산화탄소 농도 측정&#10;2. 관찰 내용: 입김을 불어넣자 CO₂ 농도와 습도가 동시에 상승함..."
+      ></textarea>
+    </section>
+  </main>
+
+  <!-- ===== [환경변수 지정 모달] 채널별 이름·단위·게이지 모양·색상 편집 ===== -->
+  <div id="channelEditorModal" class="fixed inset-0 z-50 hidden bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="sci-card w-full max-w-lg p-5 flex flex-col gap-4 animate-fade-in">
+      <div class="flex items-center justify-between border-b border-[var(--border)] pb-3">
+        <h3 id="modalChannelTitle" class="text-xl font-bold text-[var(--text)]">센서 1 환경변수 지정</h3>
+        <button type="button" onclick="closeChannelEditor()" class="sci-btn py-1 px-3">✕</button>
+      </div>
+
+      <div class="flex flex-col gap-3.5">
+        <!-- 표시 이름 -->
+        <div>
+          <label for="editChannelName" class="block text-base font-bold text-[var(--text)] mb-1">표시 이름</label>
+          <input type="text" id="editChannelName" class="sci-input w-full font-semibold" placeholder="예: 습도, 온도, 조도" />
+        </div>
+
+        <!-- 단위 -->
+        <div>
+          <label for="editChannelUnit" class="block text-base font-bold text-[var(--text)] mb-1">측정 단위</label>
+          <input type="text" id="editChannelUnit" class="sci-input w-full font-semibold" placeholder="예: %, °C, g, ppm, lux" />
+        </div>
+
+        <!-- 값 카드 게이지 모양 -->
+        <div>
+          <label for="editChannelGauge" class="block text-base font-bold text-[var(--text)] mb-1">값 카드 게이지 모양</label>
+          <select id="editChannelGauge" class="sci-input w-full font-semibold">
+            <option value="droplet">물방울 채움 (물방울 SVG 채움)</option>
+            <option value="thermometer">온도계형 (세로 온도계 수은주)</option>
+            <option value="hbar">가로 막대 (가로 막대 및 눈금)</option>
+            <option value="bignum">큰 숫자 (큰 숫자 강조 표시)</option>
+            <option value="concentration">농도 채움 (용기 채움 + 기포 애니메이션)</option>
+          </select>
+        </div>
+
+        <!-- 게이지 기준 범위 (음수 입력 가능 -> text + inputmode="decimal" + ± 토글 버튼) -->
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="editChannelMin" class="block text-base font-bold text-[var(--text)] mb-1">게이지 최솟값</label>
+            <div class="flex items-center gap-1.5">
+              <input type="text" inputmode="decimal" id="editChannelMin" class="sci-input w-full font-bold tabular-nums" />
+              <button type="button" class="sign-toggle-btn" onclick="toggleInputSign('editChannelMin')" title="부호 전환 (+/−)">±</button>
+            </div>
+          </div>
+          <div>
+            <label for="editChannelMax" class="block text-base font-bold text-[var(--text)] mb-1">게이지 최댓값</label>
+            <div class="flex items-center gap-1.5">
+              <input type="text" inputmode="decimal" id="editChannelMax" class="sci-input w-full font-bold tabular-nums" />
+              <button type="button" class="sign-toggle-btn" onclick="toggleInputSign('editChannelMax')" title="부호 전환 (+/−)">±</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 색상 선택 -->
+        <div>
+          <label class="block text-base font-bold text-[var(--text)] mb-1.5">채널 색상</label>
+          <div class="flex flex-wrap items-center gap-2.5" id="editColorSwatches">
+            <!-- JS로 8개 기본 팔레트 스와치 + 직접 선택 생성 -->
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-end gap-2 border-t border-[var(--border)] pt-3 mt-1">
+        <button type="button" onclick="closeChannelEditor()" class="sci-btn">취소</button>
+        <button type="button" id="btnSaveChannelEdit" class="sci-btn sci-btn-primary">적용하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== 메인 애플리케이션 스크립트 ===== -->
+  <script>
+    /* =========================================================================
+       1. 기본 채널(센서) 정의 및 localStorage 상태 관리
+       ========================================================================= */
+    const LINE_COLORS = [
+      '#2c6cb5', // 1. 습도
+      '#158585', // 2. 온도
+      '#cc6d3e', // 3. 무게
+      '#7d6cb3', // 4. 자기장 X
+      '#3f9a6b', // 5. 자기장 Y
+      '#c2902f', // 6. 자기장 Z
+      '#b5567f', // 7. CO2
+      '#6b8a3a'  // 8. 미세먼지
+    ];
+
+    const AXIS_BADGE_CHARS = ['①', '②', '③', '④'];
+
+    const DEFAULT_CHANNELS = [
+      { id: 0, name: '습도', unit: '%', gauge: 'droplet', color: '#2c6cb5', min: 0, max: 100, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 1, name: '온도', unit: '°C', gauge: 'thermometer', color: '#158585', min: -20, max: 50, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 2, name: '무게', unit: 'g', gauge: 'hbar', color: '#cc6d3e', min: 0, max: 1000, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 3, name: '자기장 X', unit: 'Gauss', gauge: 'bignum', color: '#7d6cb3', min: -100, max: 100, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 4, name: '자기장 Y', unit: 'Gauss', gauge: 'bignum', color: '#3f9a6b', min: -100, max: 100, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 5, name: '자기장 Z', unit: 'Gauss', gauge: 'bignum', color: '#c2902f', min: -100, max: 100, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 6, name: 'CO₂', unit: 'ppm', gauge: 'concentration', color: '#b5567f', min: 350, max: 2500, enabled: true, chartVisible: true, axisIndex: 0 },
+      { id: 7, name: '미세먼지', unit: 'μg/m³', gauge: 'concentration', color: '#6b8a3a', min: 0, max: 200, enabled: true, chartVisible: true, axisIndex: 0 }
+    ];
+
+    const STORAGE_KEY_CHANNELS = 'sci_dash_channels_v1';
+    const STORAGE_KEY_MEMO = 'sci_dash_memo_v1';
+
+    function loadChannels() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY_CHANNELS);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed) && parsed.length >= 8) {
+            return parsed.map((ch, idx) => ({
+              ...DEFAULT_CHANNELS[idx % DEFAULT_CHANNELS.length],
+              ...ch,
+              id: idx
+            }));
+          }
+        }
+      } catch (e) {
+        console.warn('채널 설정 불러오기 실패:', e);
+      }
+      return JSON.parse(JSON.stringify(DEFAULT_CHANNELS));
+    }
+
+    function saveChannels() {
+      try {
+        localStorage.setItem(STORAGE_KEY_CHANNELS, JSON.stringify(channels));
+      } catch (e) {
+        console.warn('채널 설정 저장 실패:', e);
+      }
+    }
+
+    let channels = loadChannels();
+
+    // 측정 데이터 저장소: [{ index, timeStr, timestamp, values: [v0, v1, ...] }, ...]
+    let records = [];
+    let lastRecordedTime = 0;
+
+    // 연결 장치 목록 (다중 장치 관리)
+    let connectedDevices = [];
+    let extraDeviceReaders = [];
+
+    // 데모 모드 상태
+    let isDemoMode = false;
+    let demoTimer = null;
+    let demoStep = 0;
+
+    // 그래프 제어 상태
+    let graphConfig = {
+      multiAxis: false,
+      showMean: false,
+      xWindow: 60,
+      // 각 Y축 설정: { id: 0, auto: true, min: '', max: '' }
+      axes: [
+        { id: 0, auto: true, min: '', max: '' }
+      ]
+    };
+
+    // 시간 탐색 바 공유 뷰 상태 (모든 라인 그래프 ①②③이 공유)
+    let timeView = {
+      followLatest: true,
+      startIdx: 0,
+      endIdx: 0
+    };
+
+    // Chart.js 인스턴스
+    let lineCharts = [null, null, null];
+    let scatterChart = null;
+    let renderScheduled = false;
+
+    /* =========================================================================
+       2. 유틸리티: 토스트 알림 (alert() 미사용), 태블릿 ± 부호 토글
+       ========================================================================= */
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toastContainer');
+      const el = document.createElement('div');
+      const bgMap = {
+        info: 'bg-slate-800 text-white border-slate-700',
+        ok: 'bg-[#2b9457] text-white border-[#227645]',
+        warn: 'bg-[#cc4a45] text-white border-[#a83b37]'
+      };
+      el.className = `pointer-events-auto px-4 py-3 rounded-[9px] border shadow-lg text-base font-semibold transition-all duration-200 ${bgMap[type] || bgMap.info}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(8px)';
+        setTimeout(() => el.remove(), 220);
+      }, 3200);
+    }
+
+    // 태블릿 음수 입력을 위한 ± 부호 토글 함수
+    function toggleInputSign(inputId) {
+      const input = document.getElementById(inputId);
+      if (!input || input.disabled) return;
+      const val = input.value.trim();
+      if (val === '') {
+        input.value = '-';
+      } else if (val === '-') {
+        input.value = '';
+      } else if (val.startsWith('-')) {
+        input.value = val.slice(1);
+      } else {
+        input.value = '-' + val;
+      }
+      input.focus();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    // 브라우저 지원 여부 확인 (Chrome / Edge 안내)
+    (function checkBrowserSupport() {
+      if (!navigator.serial && !navigator.usb) {
+        const banner = document.getElementById('browserWarningBanner');
+        if (banner) banner.classList.remove('hidden');
+      }
+    })();
+
+    /* =========================================================================
+       3. Web Serial 연결 코드 (이지메이커 보드 검증본 — 구조를 바꾸지 말 것)
+       ========================================================================= */
+    // 연결은 반드시 ezRequestSerialPort()로 — 안드로이드 태블릿(갤럭시 탭 등)은 WebUSB, PC는 Web Serial 을 자동 선택한다.
+    let port, reader, inputDone, inputStream;
+    let isConnected = false, isStreaming = false;
+
+    // [장치 연결/해제] 버튼
+    document.getElementById('btnConnect').addEventListener('click', async () => {
+        if (!navigator.serial && !navigator.usb) return alert("Web Serial/USB 미지원 브라우저입니다 (Chrome 권장).");
+        if (!isConnected) {
+            try {
+                port = await ezRequestSerialPort();   // 태블릿=WebUSB · PC=Web Serial 자동 선택
+                await port.open({ baudRate: 115200 }); // 통신 속도: 반드시 115200
+                isConnected = true;
+                registerConnectedDevice(port, '이지메이커 보드 #1');
+                updateMainState('connected');
+            } catch (e) { console.error("연결 에러:", e); }
+        } else { await disconnectSerial(); }
+    });
+
+    // [데이터 수신 시작/중지] 버튼
+    document.getElementById('btnStart').addEventListener('click', () => {
+        if (!isConnected && !isDemoMode) return;
+        if (isDemoMode) {
+            isStreaming = !isStreaming;
+            updateMainState(isStreaming ? 'streaming' : 'connected');
+            return;
+        }
+        if (!isStreaming) { isStreaming = true; startReading(); updateMainState('streaming'); }
+        else { isStreaming = false; stopReading(); updateMainState('connected'); }
+    });
+
+    async function disconnectSerial() {
+        if (isStreaming) await stopReading();
+        if (port) { await port.close(); port = null; }
+        await disconnectAllExtraDevices();
+        connectedDevices = [];
+        renderConnectedDevices();
+        isConnected = false; updateMainState('disconnected');
+    }
+
+    async function stopReading() {
+        if (reader) { await reader.cancel(); await inputDone.catch(()=>{}); reader = null; }
+    }
+
+    // 수신 문자열을 '\n' 기준 줄 단위로 잘라주는 변환기
+    class LineBreakTransformer {
+        constructor() { this.container = ''; }
+        transform(chunk, controller) {
+            this.container += chunk;
+            const lines = this.container.split('\n');
+            this.container = lines.pop();
+            lines.forEach(line => controller.enqueue(line));
+        }
+        flush(controller) { controller.enqueue(this.container); }
+    }
+
+    async function startReading() {
+        const textDecoder = new TextDecoderStream();
+        inputDone = port.readable.pipeTo(textDecoder.writable);
+        inputStream = textDecoder.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
+        reader = inputStream.getReader();
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (value) processData(value.trim());
+            }
+        } catch (e) { console.error(e); } finally { reader.releaseLock(); }
+    }
+
+    // [여기만 구현] 한 줄(예: "10.5, 20, 30")을 받아 화면을 업데이트
+    function processData(dataStr) {
+        if (!isStreaming) return;
+        const values = dataStr.split(',').map(v => parseFloat(v.trim()));
+        if (values.some(v => Number.isNaN(v))) return;  // 불완전한 줄은 무시
+        // values[0], values[1], ... 를 '사용 센서' 순서대로 그래프/표/카드에 반영
+        handleIncomingValues(values);
+    }
+
+    // updateMainState(state): 'connected' | 'disconnected' | 'streaming' 상태에 따라
+    // 상태 배지와 버튼 문구를 바꾸는 UI 함수 — 프로젝트 디자인에 맞게 구현
+    function updateMainState(state) {
+      const badge = document.getElementById('headerStatusBadge');
+      const dot = document.getElementById('headerStatusDot');
+      const statusText = document.getElementById('headerStatusText');
+
+      const btnHeaderConnect = document.getElementById('btnHeaderConnect');
+      const btnHeaderConnectText = document.getElementById('btnHeaderConnectText');
+      const btnHeaderStart = document.getElementById('btnHeaderStart');
+      const btnHeaderStartText = document.getElementById('btnHeaderStartText');
+
+      const btnConnect = document.getElementById('btnConnect');
+      const btnAddDevice = document.getElementById('btnAddDevice');
+      const btnDisconnectAll = document.getElementById('btnDisconnectAll');
+
+      const btnStart = document.getElementById('btnStart');
+      const btnPause = document.getElementById('btnPause');
+
+      if (state === 'disconnected') {
+        badge.className = 'sci-pill inline-flex items-center gap-2 px-3.5 py-1.5 font-bold text-base bg-slate-100 text-[var(--text-sub)] border border-[var(--border)]';
+        dot.className = 'w-3 h-3 rounded-full bg-slate-400';
+        statusText.textContent = '연결 안 됨';
+
+        btnHeaderConnect.className = 'sci-btn sci-btn-primary';
+        btnHeaderConnectText.textContent = '장치 연결';
+        btnHeaderStart.disabled = true;
+        btnHeaderStartText.textContent = '시작';
+
+        btnConnect.classList.remove('hidden');
+        btnAddDevice.classList.add('hidden');
+        btnDisconnectAll.classList.add('hidden');
+
+        btnStart.disabled = true;
+        btnPause.disabled = true;
+      } else if (state === 'connected') {
+        badge.className = 'sci-pill inline-flex items-center gap-2 px-3.5 py-1.5 font-bold text-base bg-emerald-50 text-[var(--ok)] border border-emerald-200';
+        dot.className = 'w-3 h-3 rounded-full bg-[var(--ok)]';
+        statusText.textContent = isDemoMode ? '데모 준비/일시정지' : '연결됨';
+
+        btnHeaderConnect.className = 'sci-btn';
+        btnHeaderConnectText.textContent = isDemoMode ? '데모 종료' : '연결 해제';
+        btnHeaderStart.disabled = false;
+        btnHeaderStart.className = 'sci-btn sci-btn-ok';
+        btnHeaderStartText.textContent = '시작';
+
+        if (!isDemoMode) {
+          btnConnect.classList.add('hidden');
+          btnAddDevice.classList.remove('hidden');
+          btnDisconnectAll.classList.remove('hidden');
+        }
+
+        btnStart.disabled = false;
+        btnPause.disabled = true;
+      } else if (state === 'streaming') {
+        badge.className = 'sci-pill inline-flex items-center gap-2 px-3.5 py-1.5 font-bold text-base bg-[var(--primary-bg)] text-[var(--primary)] border border-blue-200';
+        dot.className = 'w-3 h-3 rounded-full bg-[var(--primary)] animate-pulse';
+        statusText.textContent = isDemoMode ? '데모 측정 중' : '측정 중';
+
+        btnHeaderConnect.className = 'sci-btn';
+        btnHeaderConnectText.textContent = isDemoMode ? '데모 종료' : '연결 해제';
+        btnHeaderStart.disabled = false;
+        btnHeaderStart.className = 'sci-btn sci-btn-warn';
+        btnHeaderStartText.textContent = '일시정지';
+
+        if (!isDemoMode) {
+          btnConnect.classList.add('hidden');
+          btnAddDevice.classList.remove('hidden');
+          btnDisconnectAll.classList.remove('hidden');
+        }
+
+        btnStart.disabled = true;
+        btnPause.disabled = false;
+      }
+    }
+
+    /* =========================================================================
+       4. 다중 장치 연결 목록 및 데모 모드 가상 센서 데이터 생성기
+       ========================================================================= */
+    function registerConnectedDevice(portObj, label) {
+      const info = portObj.getInfo ? portObj.getInfo() : {};
+      const vid = info.usbVendorId ? '0x' + info.usbVendorId.toString(16).toUpperCase() : 'USB';
+      connectedDevices.push({
+        id: 'dev_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        name: `${label} (${vid})`,
+        port: portObj,
+        isPrimary: portObj === port
+      });
+      renderConnectedDevices();
+      showToast(`${label} 연결 완료 (115200 bps)`, 'ok');
+    }
+
+    function renderConnectedDevices() {
+      const list = document.getElementById('connectedDeviceList');
+      if (connectedDevices.length === 0) {
+        list.innerHTML = `
+          <div class="sci-pill border border-dashed border-[var(--border)] px-3 py-2.5 text-base text-[var(--text-muted)] text-center">
+            연결된 장치가 없습니다
+          </div>`;
+        return;
+      }
+
+      list.innerHTML = connectedDevices.map(dev => `
+        <div class="sci-pill border border-[var(--border)] bg-[#f7f9fc] px-3 py-2 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2.5 h-2.5 rounded-full bg-[var(--ok)] flex-shrink-0"></span>
+            <span class="text-base font-bold text-[var(--text)] truncate">${dev.name}</span>
+          </div>
+          <button type="button" onclick="disconnectSingleDevice('${dev.id}')" class="sci-btn py-0.5 px-2 text-base text-[var(--warn)] border-transparent hover:border-red-200" title="이 장치 연결 해제">
+            ✕
+          </button>
+        </div>
+      `).join('');
+    }
+
+    async function disconnectSingleDevice(devId) {
+      const idx = connectedDevices.findIndex(d => d.id === devId);
+      if (idx === -1) return;
+      const target = connectedDevices[idx];
+
+      if (target.isPrimary) {
+        await disconnectSerial();
+        showToast('주 장치 연결이 해제되었습니다.', 'info');
+        return;
+      }
+
+      try {
+        if (target.reader) {
+          await target.reader.cancel().catch(() => {});
+        }
+        if (target.port) {
+          await target.port.close().catch(() => {});
+        }
+      } catch (e) {
+        console.warn(e);
+      }
+      connectedDevices.splice(idx, 1);
+      renderConnectedDevices();
+      showToast(`${target.name} 연결 해제`, 'info');
+    }
+
+    async function disconnectAllExtraDevices() {
+      for (const dev of connectedDevices) {
+        if (!dev.isPrimary) {
+          try {
+            if (dev.reader) await dev.reader.cancel().catch(() => {});
+            if (dev.port) await dev.port.close().catch(() => {});
+          } catch (e) {}
+        }
+      }
+    }
+
+    // [＋ 장치 추가] 버튼 클릭 시 추가 시리얼 보드 연결
+    document.getElementById('btnAddDevice').addEventListener('click', async () => {
+      if (!navigator.serial && !navigator.usb) {
+        showToast('Web Serial/USB 미지원 브라우저입니다.', 'warn');
+        return;
+      }
+      try {
+        const extraPort = await ezRequestSerialPort();
+        await extraPort.open({ baudRate: 115200 });
+        const num = connectedDevices.length + 1;
+        const devEntry = {
+          id: 'dev_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+          name: `이지메이커 보드 #${num}`,
+          port: extraPort,
+          isPrimary: false,
+          reader: null
+        };
+        connectedDevices.push(devEntry);
+        renderConnectedDevices();
+        showToast(`이지메이커 보드 #${num} 추가 연결됨`, 'ok');
+
+        // 추가 보드 스트림 백그라운드 수신
+        (async () => {
+          const td = new TextDecoderStream();
+          const done = extraPort.readable.pipeTo(td.writable);
+          const stream = td.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
+          const r = stream.getReader();
+          devEntry.reader = r;
+          try {
+            while (true) {
+              const { value, done: d } = await r.read();
+              if (d) break;
+              if (value) processData(value.trim());
+            }
+          } catch (err) {
+          } finally {
+            r.releaseLock();
+            await done.catch(() => {});
+          }
+        })();
+      } catch (e) {
+        console.error('추가 장치 연결 오류:', e);
+      }
+    });
+
+    // [❌ 연결 해제] 버튼
+    document.getElementById('btnDisconnectAll').addEventListener('click', async () => {
+      await disconnectSerial();
+      showToast('모든 장치 연결이 해제되었습니다.', 'info');
+    });
+
+    // 상단 헤더 [장치 연결] / [시작·일시정지] / [일시정지] 버튼 연동
+    document.getElementById('btnHeaderConnect').addEventListener('click', () => {
+      if (isDemoMode) {
+        toggleDemoMode();
+      } else {
+        document.getElementById('btnConnect').click();
+      }
+    });
+
+    document.getElementById('btnHeaderStart').addEventListener('click', () => {
+      if (isStreaming) {
+        document.getElementById('btnPause').click();
+      } else {
+        document.getElementById('btnStart').click();
+      }
+    });
+
+    document.getElementById('btnPause').addEventListener('click', () => {
+      if (!isStreaming) return;
+      isStreaming = false;
+      if (!isDemoMode) {
+        stopReading();
+      }
+      updateMainState('connected');
+    });
+
+    // [↺ 초기화] 버튼: 기록된 측정 데이터 초기화
+    document.getElementById('btnReset').addEventListener('click', () => {
+      records = [];
+      demoStep = 0;
+      lastRecordedTime = 0;
+      timeView.followLatest = true;
+      timeView.startIdx = 0;
+      timeView.endIdx = 0;
+      document.getElementById('sampleCounterBadge').textContent = '수집 0개';
+      renderValueCards();
+      renderDataTable();
+      renderStatsTable();
+      updateAllCharts(true);
+      showToast('측정 데이터가 초기화되었습니다.', 'info');
+    });
+
+    // [🧪 데모 모드] 버튼: 실제 장치 없이 8종 과학실험 가상 센서 데이터 생성
+    function toggleDemoMode() {
+      if (!isDemoMode) {
+        if (isConnected) {
+          showToast('먼저 유선 장치 연결을 해제해 주세요.', 'warn');
+          return;
+        }
+        isDemoMode = true;
+        isStreaming = true;
+        document.getElementById('btnDemoMode').className = 'sci-btn sci-btn-primary';
+        document.getElementById('btnDemoText').textContent = '데모 중지';
+        updateMainState('streaming');
+        showToast('데모 모드가 시작되었습니다. 가상 센서 데이터를 생성합니다.', 'ok');
+
+        // 즉시 첫 샘플 1개 생성 후 타이머 실행
+        generateDemoSample();
+        demoTimer = setInterval(() => {
+          if (isStreaming && isDemoMode) {
+            generateDemoSample();
+          }
+        }, 50); // 내부 20Hz 틱, 실제 기록은 측정 주기(초)에 맞춰 필터링
+      } else {
+        isDemoMode = false;
+        isStreaming = false;
+        if (demoTimer) {
+          clearInterval(demoTimer);
+          demoTimer = null;
+        }
+        document.getElementById('btnDemoMode').className = 'sci-btn sci-btn-soft';
+        document.getElementById('btnDemoText').textContent = '데모 모드';
+        updateMainState('disconnected');
+        showToast('데모 모드가 종료되었습니다.', 'info');
+      }
+    }
+
+    function generateDemoSample() {
+      demoStep += 1;
+      const t = demoStep * 0.15;
+      // 1. 습도(%), 2. 온도(°C), 3. 무게(g), 4. 자기장X(Gauss), 5. 자기장Y, 6. 자기장Z, 7. CO2(ppm), 8. 미세먼지(μg/m³)
+      const hum = +(52 + Math.sin(t * 0.4) * 14 + (Math.random() - 0.5) * 1.2).toFixed(1);
+      const temp = +(23.5 + Math.sin(t * 0.25) * 4.5 + (Math.random() - 0.5) * 0.3).toFixed(2);
+      const weight = +(240 + Math.cos(t * 0.2) * 85 + (Math.random() - 0.5) * 2.0).toFixed(1);
+      const magX = +(Math.sin(t * 0.6) * 42 + (Math.random() - 0.5) * 2.5).toFixed(2);
+      const magY = +(Math.cos(t * 0.5) * 35 + (Math.random() - 0.5) * 2.5).toFixed(2);
+      const magZ = +(-18 + Math.sin(t * 0.35) * 28 + (Math.random() - 0.5) * 2.0).toFixed(2);
+      const co2 = Math.round(680 + Math.sin(t * 0.3) * 340 + (Math.random() - 0.5) * 18);
+      const dust = +(28 + Math.abs(Math.sin(t * 0.45)) * 45 + (Math.random() - 0.5) * 3.0).toFixed(1);
+
+      const line = `${hum}, ${temp}, ${weight}, ${magX}, ${magY}, ${magZ}, ${co2}, ${dust}`;
+      processData(line);
+    }
+
+    document.getElementById('btnDemoMode').addEventListener('click', toggleDemoMode);
+
+    /* =========================================================================
+       5. 수신 데이터 처리 및 측정 주기(0.01초 단위) 제어
+       ========================================================================= */
+    function getSamplingIntervalMs() {
+      const input = document.getElementById('samplingIntervalInput');
+      const sec = parseFloat(input.value);
+      if (Number.isNaN(sec) || sec < 0.01) return 10;
+      return Math.round(sec * 1000);
+    }
+
+    function handleIncomingValues(values) {
+      const now = Date.now();
+      const intervalMs = getSamplingIntervalMs();
+      if (now - lastRecordedTime < intervalMs) {
+        return; // 설정된 측정 주기가 지나지 않았으면 건너뜀
+      }
+      lastRecordedTime = now;
+
+      // 보드가 8개보다 많은 열을 보낼 경우 자동으로 채널 확장
+      if (values.length > channels.length) {
+        for (let i = channels.length; i < values.length; i++) {
+          channels.push({
+            id: i,
+            name: `센서 ${i + 1}`,
+            unit: '',
+            gauge: 'bignum',
+            color: LINE_COLORS[i % LINE_COLORS.length],
+            min: 0,
+            max: 100,
+            enabled: true,
+            chartVisible: true,
+            axisIndex: 0
+          });
+        }
+        saveChannels();
+        renderChannelSelector();
+        renderGraphSensorChips();
+        updateScatterSelects();
+      }
+
+      const d = new Date(now);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      const ms = String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0');
+      const timeStr = `${hh}:${mm}:${ss}.${ms}`;
+
+      records.push({
+        index: records.length + 1,
+        timeStr,
+        timestamp: now,
+        values
+      });
+
+      document.getElementById('sampleCounterBadge').textContent = `수집 ${records.length}개`;
+
+      // 최신 추적 모드면 시간 탐색 창을 최신 데이터로 이동
+      if (timeView.followLatest) {
+        const total = records.length;
+        timeView.endIdx = total - 1;
+        timeView.startIdx = Math.max(0, total - graphConfig.xWindow);
+      }
+
+      // 고주파(0.01초) 수신 시 화면 렌더링 부하 방지를 위해 rAF 스케줄링
+      scheduleDashboardRender();
+    }
+
+    function scheduleDashboardRender() {
+      if (renderScheduled) return;
+      renderScheduled = true;
+      requestAnimationFrame(() => {
+        renderScheduled = false;
+        renderValueCards();
+        prependLatestDataRow();
+        renderStatsTable();
+        updateAllCharts(false);
+      });
+    }
+
+    /* =========================================================================
+       6. 표시 데이터 선택 & 채널별 환경변수 지정 패널
+       ========================================================================= */
+    let editingChannelIdx = null;
+
+    function renderChannelSelector() {
+      const grid = document.getElementById('channelSelectorGrid');
+      grid.innerHTML = channels.map((ch, idx) => `
+        <div class="sci-pill border ${ch.enabled ? 'border-[var(--border)] bg-white' : 'border-dashed border-slate-300 bg-slate-50 opacity-75'} px-3 py-2 flex items-center justify-between gap-2 transition-colors">
+          <!-- 색상 점 + 채널명(클릭 시 환경변수 지정 열기) -->
+          <button type="button" onclick="openChannelEditor(${idx})" class="flex items-center gap-2 min-w-0 text-left flex-1 cursor-pointer group" title="클릭하여 환경변수 지정">
+            <span class="w-4 h-4 rounded-full flex-shrink-0 border border-black/10" style="background-color: ${ch.color};"></span>
+            <span class="text-base font-bold text-[var(--text)] truncate group-hover:text-[var(--primary)]">
+              <span class="text-[var(--text-muted)] font-semibold">열${idx + 1}</span> ${ch.name}
+            </span>
+            <span class="text-base text-[var(--text-sub)] flex-shrink-0">${ch.unit ? `(${ch.unit})` : ''}</span>
+          </button>
+
+          <!-- 편집(✎) 버튼 + 표시 토글 -->
+          <div class="flex items-center gap-2 flex-shrink-0">
+            <button type="button" onclick="openChannelEditor(${idx})" class="sci-btn py-1 px-2 text-base" title="환경변수 지정 (이름·단위·게이지·색상)">
+              ✎
+            </button>
+            <label class="toggle-switch" title="대시보드 표시 켜기/끄기">
+              <input type="checkbox" ${ch.enabled ? 'checked' : ''} onchange="toggleChannelEnabled(${idx}, this.checked)" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function toggleChannelEnabled(idx, isEnabled) {
+      channels[idx].enabled = isEnabled;
+      saveChannels();
+
+      // 다중 축 개수가 활성 채널 수를 넘지 않도록 보정
+      const enabledCount = channels.filter(c => c.enabled).length;
+      if (graphConfig.multiAxis && enabledCount < 2) {
+        graphConfig.multiAxis = false;
+        document.getElementById('chkMultiAxis').checked = false;
+        graphConfig.axes = [{ id: 0, auto: true, min: '', max: '' }];
+        channels.forEach(c => { c.axisIndex = 0; });
+      } else if (graphConfig.multiAxis && graphConfig.axes.length > enabledCount) {
+        graphConfig.axes = graphConfig.axes.slice(0, enabledCount);
+        redistributeSensorsToAxes();
+      }
+
+      refreshAllChannelBoundViews();
+    }
+
+    function openChannelEditor(idx) {
+      editingChannelIdx = idx;
+      const ch = channels[idx];
+      document.getElementById('modalChannelTitle').textContent = `열 ${idx + 1} (${ch.name}) 환경변수 지정`;
+      document.getElementById('editChannelName').value = ch.name;
+      document.getElementById('editChannelUnit').value = ch.unit;
+      document.getElementById('editChannelGauge').value = ch.gauge;
+      document.getElementById('editChannelMin').value = ch.min;
+      document.getElementById('editChannelMax').value = ch.max;
+
+      const swatchContainer = document.getElementById('editColorSwatches');
+      swatchContainer.innerHTML = LINE_COLORS.map(hex => `
+        <button
+          type="button"
+          onclick="selectEditorColor('${hex}')"
+          data-swatch="${hex}"
+          class="w-9 h-9 rounded-full border-2 transition-transform cursor-pointer ${ch.color.toLowerCase() === hex.toLowerCase() ? 'scale-110 border-slate-900 ring-2 ring-offset-1 ring-slate-400' : 'border-white shadow'}"
+          style="background-color: ${hex};"
+          title="${hex}"
+        ></button>
+      `).join('') + `
+        <label class="inline-flex items-center gap-1.5 ml-1 cursor-pointer">
+          <span class="text-base font-semibold text-[var(--text-sub)]">직접 선택:</span>
+          <input type="color" id="editChannelColorPicker" value="${ch.color}" oninput="selectEditorColor(this.value)" class="w-9 h-9 rounded cursor-pointer border border-[var(--border)]" />
+        </label>
+      `;
+
+      document.getElementById('channelEditorModal').classList.remove('hidden');
+    }
+
+    function selectEditorColor(hex) {
+      const picker = document.getElementById('editChannelColorPicker');
+      if (picker) picker.value = hex;
+      document.querySelectorAll('#editColorSwatches button[data-swatch]').forEach(btn => {
+        if (btn.getAttribute('data-swatch').toLowerCase() === hex.toLowerCase()) {
+          btn.classList.add('scale-110', 'border-slate-900', 'ring-2', 'ring-offset-1', 'ring-slate-400');
+          btn.classList.remove('border-white');
+        } else {
+          btn.classList.remove('scale-110', 'border-slate-900', 'ring-2', 'ring-offset-1', 'ring-slate-400');
+          btn.classList.add('border-white');
+        }
+      });
+    }
+
+    function closeChannelEditor() {
+      document.getElementById('channelEditorModal').classList.add('hidden');
+      editingChannelIdx = null;
+    }
+
+    document.getElementById('btnSaveChannelEdit').addEventListener('click', () => {
+      if (editingChannelIdx === null) return;
+      const ch = channels[editingChannelIdx];
+      const newName = document.getElementById('editChannelName').value.trim();
+      const newUnit = document.getElementById('editChannelUnit').value.trim();
+      const newGauge = document.getElementById('editChannelGauge').value;
+      const minVal = parseFloat(document.getElementById('editChannelMin').value);
+      const maxVal = parseFloat(document.getElementById('editChannelMax').value);
+      const newColor = document.getElementById('editChannelColorPicker').value;
+
+      if (!newName) {
+        showToast('표시 이름을 입력해 주세요.', 'warn');
+        return;
+      }
+
+      ch.name = newName;
+      ch.unit = newUnit;
+      ch.gauge = newGauge;
+      if (!Number.isNaN(minVal)) ch.min = minVal;
+      if (!Number.isNaN(maxVal) && maxVal > ch.min) ch.max = maxVal;
+      ch.color = newColor;
+
+      saveChannels();
+      closeChannelEditor();
+      refreshAllChannelBoundViews();
+      showToast(`'${ch.name}' 환경변수 설정이 반영되었습니다.`, 'ok');
+    });
+
+    document.getElementById('btnResetChannels').addEventListener('click', () => {
+      channels = JSON.parse(JSON.stringify(DEFAULT_CHANNELS));
+      saveChannels();
+      graphConfig.multiAxis = false;
+      document.getElementById('chkMultiAxis').checked = false;
+      graphConfig.axes = [{ id: 0, auto: true, min: '', max: '' }];
+      refreshAllChannelBoundViews();
+      showToast('8개 기본 센서 설정으로 복원되었습니다.', 'info');
+    });
+
+    function refreshAllChannelBoundViews() {
+      renderChannelSelector();
+      renderValueCards();
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      renderDataTable();
+      renderStatsTable();
+      updateScatterSelects();
+      updateAllCharts(true);
+    }
+
+    /* =========================================================================
+       7. 맞춤형 SVG 값 카드 게이지 렌더링 (물방울 / 온도계 / 가로막대 / 큰숫자 / 농도채움)
+       ========================================================================= */
+    function clampRatio(val, min, max) {
+      if (val === null || val === undefined || Number.isNaN(val)) return 0;
+      if (max <= min) return 0;
+      return Math.max(0, Math.min(1, (val - min) / (max - min)));
+    }
+
+    function buildGaugeSvg(ch, val) {
+      const ratio = clampRatio(val, ch.min, ch.max);
+      const pct = Math.round(ratio * 100);
+      const uid = `g_${ch.id}`;
+
+      if (ch.gauge === 'droplet') {
+        // 1. 물방울 채움 (Teardrop SVG — 값(%)만큼 물이 차오름)
+        const fillH = 68 * ratio;
+        const fillY = 74 - fillH;
+        return `
+          <svg viewBox="0 0 64 80" class="w-16 h-20 flex-shrink-0" aria-label="물방울 게이지">
+            <defs>
+              <clipPath id="clip_${uid}">
+                <path d="M32 6 C32 6 10 34 10 52 C10 64.5 19.8 74 32 74 C44.2 74 54 64.5 54 52 C54 34 32 6 32 6 Z" />
+              </clipPath>
+            </defs>
+            <!-- 배경 물방울 -->
+            <path d="M32 6 C32 6 10 34 10 52 C10 64.5 19.8 74 32 74 C44.2 74 54 64.5 54 52 C54 34 32 6 32 6 Z"
+                  fill="#eef3f9" stroke="${ch.color}" stroke-width="2.5" />
+            <!-- 채워지는 물 -->
+            <g clip-path="url(#clip_${uid})">
+              <rect x="6" y="${fillY}" width="52" height="${fillH + 4}" fill="${ch.color}" fill-opacity="0.85" class="gauge-smooth" />
+              <rect x="6" y="${fillY}" width="52" height="3" fill="#ffffff" fill-opacity="0.45" class="gauge-smooth" />
+            </g>
+            <!-- 유리 광택 -->
+            <path d="M21 44 C19 50 20 57 24 62" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.7" />
+          </svg>`;
+      }
+
+      if (ch.gauge === 'thermometer') {
+        // 2. 온도계형 (세로 온도계 SVG — 수은주 오르내림 및 눈금 표시)
+        const stemMaxH = 44;
+        const mercH = stemMaxH * ratio;
+        const mercY = 54 - mercH;
+        return `
+          <svg viewBox="0 0 64 80" class="w-16 h-20 flex-shrink-0" aria-label="온도계 게이지">
+            <!-- 온도계 외곽 -->
+            <rect x="23" y="8" width="12" height="48" rx="6" fill="#eef3f9" stroke="#64748b" stroke-width="2" />
+            <circle cx="29" cy="62" r="11" fill="#eef3f9" stroke="#64748b" stroke-width="2" />
+            <!-- 수은주 기둥 -->
+            <rect x="26" y="${mercY}" width="6" height="${mercH + 8}" rx="3" fill="#cc4a45" class="gauge-smooth" />
+            <!-- 하단 구부 -->
+            <circle cx="29" cy="62" r="8" fill="#cc4a45" />
+            <!-- 우측 눈금 -->
+            <line x1="38" y1="14" x2="46" y2="14" stroke="#64748b" stroke-width="2" />
+            <line x1="38" y1="24" x2="43" y2="24" stroke="#94a3b8" stroke-width="1.8" />
+            <line x1="38" y1="34" x2="46" y2="34" stroke="#64748b" stroke-width="2" />
+            <line x1="38" y1="44" x2="43" y2="44" stroke="#94a3b8" stroke-width="1.8" />
+            <line x1="38" y1="52" x2="46" y2="52" stroke="#64748b" stroke-width="2" />
+          </svg>`;
+      }
+
+      if (ch.gauge === 'hbar') {
+        // 3. 가로 막대 (가로 막대 게이지 — 값만큼 막대 채움 및 눈금 표시)
+        const barW = 112 * ratio;
+        return `
+          <svg viewBox="0 0 128 56" class="w-32 h-14 flex-shrink-0" aria-label="가로 막대 게이지">
+            <!-- 눈금선 -->
+            <line x1="8" y1="10" x2="8" y2="18" stroke="#64748b" stroke-width="2" />
+            <line x1="36" y1="12" x2="36" y2="18" stroke="#94a3b8" stroke-width="1.8" />
+            <line x1="64" y1="10" x2="64" y2="18" stroke="#64748b" stroke-width="2" />
+            <line x1="92" y1="12" x2="92" y2="18" stroke="#94a3b8" stroke-width="1.8" />
+            <line x1="120" y1="10" x2="120" y2="18" stroke="#64748b" stroke-width="2" />
+            <!-- 트랙 -->
+            <rect x="8" y="22" width="112" height="18" rx="9" fill="#eef3f9" stroke="${ch.color}" stroke-width="2" />
+            <!-- 채움 막대 -->
+            <rect x="8" y="22" width="${barW}" height="18" rx="9" fill="${ch.color}" class="gauge-smooth" />
+          </svg>`;
+      }
+
+      if (ch.gauge === 'concentration') {
+        // 5. 농도 채움 (용기 채움 SVG — 농도만큼 차오르고 기포 애니메이션)
+        const liquidH = 54 * ratio;
+        const liquidY = 70 - liquidH;
+        return `
+          <svg viewBox="0 0 64 80" class="w-16 h-20 flex-shrink-0" aria-label="농도 채움 게이지">
+            <defs>
+              <clipPath id="clip_${uid}">
+                <rect x="13" y="14" width="38" height="56" rx="5" />
+              </clipPath>
+            </defs>
+            <!-- 비커 외곽 -->
+            <path d="M10 12 H54 M13 12 V65 A5 5 0 0 0 18 70 H46 A5 5 0 0 0 51 65 V12"
+                  fill="#eef3f9" stroke="#64748b" stroke-width="2.2" stroke-linecap="round" />
+            <!-- 채워지는 농도 용액 + 기포 -->
+            <g clip-path="url(#clip_${uid})">
+              <rect x="12" y="${liquidY}" width="40" height="${liquidH + 4}" fill="${ch.color}" fill-opacity="0.82" class="gauge-smooth" />
+              ${val !== null ? `
+                <circle cx="24" cy="64" r="2.6" fill="#ffffff" class="bubble-anim-1" />
+                <circle cx="34" cy="67" r="2.1" fill="#ffffff" class="bubble-anim-2" />
+                <circle cx="42" cy="63" r="2.8" fill="#ffffff" class="bubble-anim-3" />
+              ` : ''}
+            </g>
+            <!-- 비커 눈금 -->
+            <line x1="16" y1="26" x2="25" y2="26" stroke="#475569" stroke-width="1.8" />
+            <line x1="16" y1="40" x2="28" y2="40" stroke="#475569" stroke-width="1.8" />
+            <line x1="16" y1="54" x2="25" y2="54" stroke="#475569" stroke-width="1.8" />
+          </svg>`;
+      }
+
+      // 4. 큰 숫자 (기본: 0 기준 양방향 막대 보조 인디케이터 포함)
+      return `
+        <div class="flex flex-col items-end justify-center w-20 flex-shrink-0">
+          <div class="w-full h-3 rounded-full bg-[#eef3f9] overflow-hidden border border-[var(--border)]">
+            <div class="h-full rounded-full gauge-smooth" style="width: ${pct}%; background-color: ${ch.color};"></div>
+          </div>
+          <span class="text-base font-bold mt-1 tabular-nums" style="color: ${ch.color};">${pct}%</span>
+        </div>`;
+    }
+
+    function renderValueCards() {
+      const container = document.getElementById('valueCardsGrid');
+      const enabledChannels = channels.filter(c => c.enabled);
+
+      if (enabledChannels.length === 0) {
+        container.innerHTML = `
+          <div class="sci-card col-span-full p-6 text-center text-base text-[var(--text-sub)]">
+            표시할 채널이 선택되지 않았습니다. 상단 <strong>[표시 데이터 선택]</strong> 패널에서 센서를 켜 주세요.
+          </div>`;
+        return;
+      }
+
+      const latestRecord = records.length > 0 ? records[records.length - 1] : null;
+
+      container.innerHTML = enabledChannels.map(ch => {
+        const val = latestRecord && latestRecord.values[ch.id] !== undefined ? latestRecord.values[ch.id] : null;
+        const displayVal = val !== null ? formatNumber(val) : '--';
+
+        // 세션 최소/최대 계산
+        let minVal = null, maxVal = null;
+        for (let i = 0; i < records.length; i++) {
+          const v = records[i].values[ch.id];
+          if (v !== undefined && !Number.isNaN(v)) {
+            if (minVal === null || v < minVal) minVal = v;
+            if (maxVal === null || v > maxVal) maxVal = v;
+          }
+        }
+
+        return `
+          <div class="sci-card p-4 flex flex-col justify-between gap-2 relative overflow-hidden">
+            <!-- 상단 컬러 포인트 바 -->
+            <div class="absolute top-0 left-0 right-0 h-1.5" style="background-color: ${ch.color};"></div>
+
+            <div class="flex items-start justify-between gap-2 pt-1">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span class="w-3.5 h-3.5 rounded-full flex-shrink-0" style="background-color: ${ch.color};"></span>
+                  <span class="text-lg font-bold text-[var(--text)] truncate">${ch.name}</span>
+                </div>
+                <div class="mt-2 flex items-baseline gap-1.5 flex-wrap">
+                  <span class="text-3xl sm:text-4xl font-extrabold tracking-tight tabular-nums" style="color: ${ch.color};">
+                    ${displayVal}
+                  </span>
+                  <span class="text-lg font-bold text-[var(--text-sub)]">${ch.unit}</span>
+                </div>
+              </div>
+
+              <!-- 맞춤형 SVG 게이지 -->
+              ${buildGaugeSvg(ch, val)}
+            </div>
+
+            <div class="border-t border-[var(--border)] pt-2 mt-1 flex items-center justify-between text-base text-[var(--text-sub)] tabular-nums">
+              <span>최소: <strong>${minVal !== null ? formatNumber(minVal) : '-'}</strong></span>
+              <span>최대: <strong>${maxVal !== null ? formatNumber(maxVal) : '-'}</strong></span>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function formatNumber(num) {
+      if (num === null || num === undefined || Number.isNaN(num)) return '-';
+      if (Math.abs(num) >= 100) return num.toFixed(1);
+      if (Math.abs(num) >= 10) return num.toFixed(2);
+      return num.toFixed(2);
+    }
+
+    /* =========================================================================
+       8. 라인 그래프 제어 패널 (다중 축 ①~④, 개별 자동/수동, 색 통일, 센서 칩)
+       ========================================================================= */
+    // 해당 축에 연결된 첫 번째 센서의 색상을 가져와 축 라벨·눈금·축선 색상으로 통일
+    function getAxisColor(axisIdx) {
+      const enabled = channels.filter(c => c.enabled);
+      const assigned = enabled.find(c => c.chartVisible && c.axisIndex === axisIdx)
+                    || enabled.find(c => c.axisIndex === axisIdx)
+                    || enabled[axisIdx % Math.max(1, enabled.length)];
+      return assigned ? assigned.color : LINE_COLORS[axisIdx % LINE_COLORS.length];
+    }
+
+    // 축 개수가 변경될 때 활성 센서들을 축에 고르게 다시 배정
+    function redistributeSensorsToAxes() {
+      const numAxes = graphConfig.axes.length;
+      const enabled = channels.filter(c => c.enabled);
+      enabled.forEach((ch, idx) => {
+        ch.axisIndex = idx % numAxes;
+      });
+      saveChannels();
+    }
+
+    // [다중 축] 토글 이벤트
+    document.getElementById('chkMultiAxis').addEventListener('change', (e) => {
+      const enabledCount = channels.filter(c => c.enabled).length;
+      if (e.target.checked) {
+        if (enabledCount < 2) {
+          e.target.checked = false;
+          showToast('다중 축을 사용하려면 최소 2개 이상의 센서가 켜져 있어야 합니다.', 'warn');
+          return;
+        }
+        graphConfig.multiAxis = true;
+        graphConfig.axes = [
+          { id: 0, auto: true, min: '', max: '' },
+          { id: 1, auto: true, min: '', max: '' }
+        ];
+        redistributeSensorsToAxes();
+      } else {
+        graphConfig.multiAxis = false;
+        graphConfig.axes = [{ id: 0, auto: true, min: '', max: '' }];
+        channels.forEach(c => { c.axisIndex = 0; });
+        saveChannels();
+      }
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      updateAllCharts(true);
+    });
+
+    // [＋ 축 추가] 버튼 이벤트 (최대 4개, 활성 센서 개수를 넘지 않음)
+    document.getElementById('btnAddAxis').addEventListener('click', () => {
+      const enabledCount = channels.filter(c => c.enabled).length;
+      const maxAxes = Math.min(4, enabledCount);
+      if (graphConfig.axes.length >= maxAxes) {
+        showToast(`축은 최대 ${maxAxes}개까지 추가할 수 있습니다.`, 'warn');
+        return;
+      }
+      graphConfig.axes.push({
+        id: graphConfig.axes.length,
+        auto: true,
+        min: '',
+        max: ''
+      });
+      redistributeSensorsToAxes();
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      updateAllCharts(true);
+    });
+
+    // 특정 축 제거 ([－ 축] 버튼)
+    function removeYAxis(axisIdx) {
+      if (graphConfig.axes.length <= 2) {
+        // 2개에서 줄이면 다중 축 해제
+        graphConfig.multiAxis = false;
+        document.getElementById('chkMultiAxis').checked = false;
+        graphConfig.axes = [{ id: 0, auto: true, min: '', max: '' }];
+        channels.forEach(c => { c.axisIndex = 0; });
+        saveChannels();
+      } else {
+        graphConfig.axes.splice(axisIdx, 1);
+        graphConfig.axes.forEach((ax, i) => { ax.id = i; });
+        redistributeSensorsToAxes();
+      }
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      updateAllCharts(true);
+    }
+
+    function renderYAxisConfigRows() {
+      const container = document.getElementById('yAxisConfigContainer');
+      const btnAddAxis = document.getElementById('btnAddAxis');
+      const enabledCount = channels.filter(c => c.enabled).length;
+      const maxAxes = Math.min(4, enabledCount);
+
+      if (graphConfig.multiAxis) {
+        btnAddAxis.classList.remove('hidden');
+        btnAddAxis.disabled = graphConfig.axes.length >= maxAxes;
+      } else {
+        btnAddAxis.classList.add('hidden');
+      }
+
+      if (!graphConfig.multiAxis) {
+        const ax = graphConfig.axes[0];
+        container.innerHTML = `
+          <div class="bg-[#f7f9fc] border border-[var(--border)] rounded-[9px] p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <span class="text-base font-bold text-[var(--text)]">Y축 범위</span>
+              <button type="button" onclick="toggleAxisAuto(0)" class="sci-btn ${ax.auto ? 'sci-btn-primary' : ''} py-1.5 px-3">
+                ${ax.auto ? '자동 범위' : '수동 범위'}
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="flex items-center gap-1.5">
+                <label for="yMinInput_0" class="text-base font-semibold text-[var(--text-sub)]">최소:</label>
+                <input
+                  type="text"
+                  inputmode="decimal"
+                  id="yMinInput_0"
+                  value="${ax.min}"
+                  ${ax.auto ? 'disabled' : ''}
+                  oninput="updateAxisBound(0, 'min', this.value)"
+                  placeholder="자동"
+                  class="sci-input w-24 text-right font-bold tabular-nums py-1.5"
+                />
+                <button type="button" class="sign-toggle-btn" ${ax.auto ? 'disabled' : ''} onclick="toggleInputSign('yMinInput_0')" title="부호 전환 (+/−)">±</button>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <label for="yMaxInput_0" class="text-base font-semibold text-[var(--text-sub)]">최대:</label>
+                <input
+                  type="text"
+                  inputmode="decimal"
+                  id="yMaxInput_0"
+                  value="${ax.max}"
+                  ${ax.auto ? 'disabled' : ''}
+                  oninput="updateAxisBound(0, 'max', this.value)"
+                  placeholder="자동"
+                  class="sci-input w-24 text-right font-bold tabular-nums py-1.5"
+                />
+                <button type="button" class="sign-toggle-btn" ${ax.auto ? 'disabled' : ''} onclick="toggleInputSign('yMaxInput_0')" title="부호 전환 (+/−)">±</button>
+              </div>
+            </div>
+          </div>`;
+        return;
+      }
+
+      // 다중 축 모드: Y축 ① ←왼쪽, Y축 ② →오른쪽, Y축 ③ ←왼쪽, Y축 ④ →오른쪽
+      container.innerHTML = graphConfig.axes.map((ax, idx) => {
+        const axisColor = getAxisColor(idx);
+        const sideLabel = idx % 2 === 0 ? '←왼쪽' : '→오른쪽';
+        const badgeChar = AXIS_BADGE_CHARS[idx] || `${idx + 1}`;
+        return `
+          <div class="bg-[#f7f9fc] border-2 rounded-[9px] p-3 flex flex-wrap items-center justify-between gap-2.5" style="border-color: ${axisColor}44;">
+            <div class="flex items-center gap-2.5">
+              <span class="text-base font-extrabold px-2.5 py-1 rounded-[9px] text-white" style="background-color: ${axisColor};">
+                Y축 ${badgeChar} ${sideLabel}
+              </span>
+              <button type="button" onclick="toggleAxisAuto(${idx})" class="sci-btn ${ax.auto ? 'sci-btn-primary' : ''} py-1 px-3">
+                ${ax.auto ? '자동' : '수동'}
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2.5">
+              <div class="flex items-center gap-1.5">
+                <label for="yMinInput_${idx}" class="text-base font-semibold text-[var(--text-sub)]">최소:</label>
+                <input
+                  type="text"
+                  inputmode="decimal"
+                  id="yMinInput_${idx}"
+                  value="${ax.min}"
+                  ${ax.auto ? 'disabled' : ''}
+                  oninput="updateAxisBound(${idx}, 'min', this.value)"
+                  placeholder="자동"
+                  class="sci-input w-24 text-right font-bold tabular-nums py-1"
+                />
+                <button type="button" class="sign-toggle-btn" ${ax.auto ? 'disabled' : ''} onclick="toggleInputSign('yMinInput_${idx}')" title="부호 전환 (+/−)">±</button>
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <label for="yMaxInput_${idx}" class="text-base font-semibold text-[var(--text-sub)]">최대:</label>
+                <input
+                  type="text"
+                  inputmode="decimal"
+                  id="yMaxInput_${idx}"
+                  value="${ax.max}"
+                  ${ax.auto ? 'disabled' : ''}
+                  oninput="updateAxisBound(${idx}, 'max', this.value)"
+                  placeholder="자동"
+                  class="sci-input w-24 text-right font-bold tabular-nums py-1"
+                />
+                <button type="button" class="sign-toggle-btn" ${ax.auto ? 'disabled' : ''} onclick="toggleInputSign('yMaxInput_${idx}')" title="부호 전환 (+/−)">±</button>
+              </div>
+
+              <button type="button" onclick="removeYAxis(${idx})" class="sci-btn py-1 px-2.5 text-[var(--warn)]" title="이 Y축 제거">
+                － 축
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function toggleAxisAuto(axisIdx) {
+      const ax = graphConfig.axes[axisIdx];
+      if (!ax) return;
+      ax.auto = !ax.auto;
+      renderYAxisConfigRows();
+      updateAllCharts(true);
+    }
+
+    function updateAxisBound(axisIdx, key, rawVal) {
+      const ax = graphConfig.axes[axisIdx];
+      if (!ax) return;
+      ax[key] = rawVal;
+      updateAllCharts(true);
+    }
+
+    // X축 표시 갯수 슬라이더 & 숫자 입력 동기화
+    const xSlider = document.getElementById('xWindowSlider');
+    const xNumber = document.getElementById('xWindowNumber');
+
+    function setXWindowCount(val) {
+      const n = Math.max(10, Math.min(500, parseInt(val, 10) || 60));
+      graphConfig.xWindow = n;
+      xSlider.value = n;
+      xNumber.value = n;
+      if (records.length > 0) {
+        timeView.followLatest = true;
+        timeView.endIdx = records.length - 1;
+        timeView.startIdx = Math.max(0, records.length - n);
+      }
+      updateAllCharts(true);
+    }
+
+    xSlider.addEventListener('input', (e) => setXWindowCount(e.target.value));
+    xNumber.addEventListener('change', (e) => setXWindowCount(e.target.value));
+
+    // 평균선 표시 토글
+    document.getElementById('chkShowMean').addEventListener('change', (e) => {
+      graphConfig.showMean = e.target.checked;
+      updateAllCharts(true);
+    });
+
+    // 그래프 표시 선택 칩 렌더링 (칩 본체: 표시/숨김, 번호 ①②③④: 연결 축 순환)
+    function renderGraphSensorChips() {
+      const container = document.getElementById('graphSensorChips');
+      const enabled = channels.filter(c => c.enabled);
+
+      if (enabled.length === 0) {
+        container.innerHTML = `<span class="text-base text-[var(--text-muted)]">활성화된 센서가 없습니다.</span>`;
+        return;
+      }
+
+      container.innerHTML = enabled.map(ch => {
+        const axIdx = ch.axisIndex % graphConfig.axes.length;
+        const badgeChar = AXIS_BADGE_CHARS[axIdx] || '①';
+        const axisColor = graphConfig.multiAxis ? getAxisColor(axIdx) : ch.color;
+
+        return `
+          <div
+            onclick="toggleSensorLineVisible(${ch.id})"
+            class="sci-pill inline-flex items-center gap-2 px-3 py-1.5 border-2 cursor-pointer select-none transition-all ${ch.chartVisible ? 'bg-white shadow-xs' : 'bg-slate-100 opacity-50'}"
+            style="border-color: ${ch.chartVisible ? ch.color : '#cbd5e1'};"
+            title="클릭하여 그래프 선 표시/숨김"
+          >
+            <span class="w-3.5 h-3.5 rounded-full flex-shrink-0" style="background-color: ${ch.color};"></span>
+            <span class="text-base font-bold text-[var(--text)]">${ch.name}</span>
+            ${graphConfig.multiAxis ? `
+              <button
+                type="button"
+                onclick="event.stopPropagation(); cycleSensorAxis(${ch.id});"
+                class="ml-0.5 px-2 py-0.5 rounded-full text-base font-extrabold text-white transition-transform hover:scale-110"
+                style="background-color: ${axisColor};"
+                title="클릭하여 연결된 Y축 변경 (①~${AXIS_BADGE_CHARS[graphConfig.axes.length - 1]})"
+              >
+                ${badgeChar}
+              </button>
+            ` : ''}
+          </div>`;
+      }).join('');
+    }
+
+    function toggleSensorLineVisible(channelId) {
+      const ch = channels[channelId];
+      if (!ch) return;
+      ch.chartVisible = !ch.chartVisible;
+      saveChannels();
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      updateAllCharts(true);
+    }
+
+    function cycleSensorAxis(channelId) {
+      if (!graphConfig.multiAxis) return;
+      const ch = channels[channelId];
+      if (!ch) return;
+      ch.axisIndex = (ch.axisIndex + 1) % graphConfig.axes.length;
+      saveChannels();
+      // 축 색상이 바뀌었을 수 있으므로 Y축 설정 행과 칩 모두 다시 렌더링
+      renderYAxisConfigRows();
+      renderGraphSensorChips();
+      updateAllCharts(true);
+    }
+
+    /* =========================================================================
+       9. 라인 그래프 ① · ② · ③ 및 동기화된 시간 탐색 바 (Time Scrubbing Bar)
+       ========================================================================= */
+    function initCharts() {
+      const chartIds = ['lineChart0', 'lineChart1', 'lineChart2'];
+      chartIds.forEach((canvasId, idx) => {
+        const ctx = document.getElementById(canvasId).getContext('2d');
+        lineCharts[idx] = new Chart(ctx, {
+          type: 'line',
+          data: { labels: [], datasets: [] },
+          options: buildLineChartOptions(idx)
+        });
+      });
+
+      const scatterCtx = document.getElementById('scatterChart').getContext('2d');
+      scatterChart = new Chart(scatterCtx, {
+        type: 'scatter',
+        data: { datasets: [] },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: {
+            legend: {
+              labels: {
+                font: { size: 15, weight: 'bold' },
+                color: '#1a2433'
+              }
+            },
+            tooltip: {
+              titleFont: { size: 15 },
+              bodyFont: { size: 15 }
+            }
+          },
+          scales: {
+            x: {
+              title: { display: true, text: 'X축', font: { size: 15, weight: 'bold' }, color: '#1a2433' },
+              ticks: { font: { size: 14 }, color: '#4b5a6e' },
+              grid: { color: '#e2e8f0' }
+            },
+            y: {
+              title: { display: true, text: 'Y축', font: { size: 15, weight: 'bold' }, color: '#1a2433' },
+              ticks: { font: { size: 14 }, color: '#4b5a6e' },
+              grid: { color: '#e2e8f0' }
+            }
+          }
+        }
+      });
+
+      renderAllScrubbers();
+    }
+
+    function buildLineChartOptions(chartIndex) {
+      const scales = {
+        x: {
+          ticks: {
+            font: { size: 14, weight: '600' },
+            color: '#4b5a6e',
+            maxRotation: 0,
+            autoSkip: true,
+            maxTicksLimit: 8
+          },
+          grid: { color: '#e6ecf2' }
+        }
+      };
+
+      if (!graphConfig.multiAxis) {
+        const ax = graphConfig.axes[0];
+        const minNum = parseFloat(ax.min);
+        const maxNum = parseFloat(ax.max);
+        scales.y0 = {
+          type: 'linear',
+          position: 'left',
+          min: !ax.auto && !Number.isNaN(minNum) ? minNum : undefined,
+          max: !ax.auto && !Number.isNaN(maxNum) ? maxNum : undefined,
+          ticks: {
+            font: { size: 14, weight: '600' },
+            color: '#4b5a6e'
+          },
+          grid: { color: '#e6ecf2' }
+        };
+      } else {
+        graphConfig.axes.forEach((ax, idx) => {
+          const axisColor = getAxisColor(idx);
+          const minNum = parseFloat(ax.min);
+          const maxNum = parseFloat(ax.max);
+          const badgeChar = AXIS_BADGE_CHARS[idx] || '';
+
+          scales[`y${idx}`] = {
+            type: 'linear',
+            position: idx % 2 === 0 ? 'left' : 'right',
+            min: !ax.auto && !Number.isNaN(minNum) ? minNum : undefined,
+            max: !ax.auto && !Number.isNaN(maxNum) ? maxNum : undefined,
+            border: {
+              display: true,
+              color: axisColor,
+              width: 2.5
+            },
+            ticks: {
+              font: { size: 14, weight: 'bold' },
+              color: axisColor
+            },
+            title: {
+              display: true,
+              text: `Y축 ${badgeChar}`,
+              color: axisColor,
+              font: { size: 14, weight: 'bold' }
+            },
+            grid: {
+              drawOnChartArea: idx === 0,
+              color: '#e6ecf2'
+            }
+          };
+        });
+      }
+
+      return {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: {
+          mode: 'index',
+          intersect: false
+        },
+        plugins: {
+          legend: {
+            position: 'top',
+            labels: {
+              font: { size: 15, weight: 'bold' },
+              color: '#1a2433',
+              usePointStyle: true,
+              boxWidth: 12,
+              padding: 16
+            }
+          },
+          tooltip: {
+            titleFont: { size: 15, weight: 'bold' },
+            bodyFont: { size: 15 },
+            padding: 10
+          }
+        },
+        scales
+      };
+    }
+
+    function updateAllCharts(rebuildScales = false) {
+      const total = records.length;
+      if (total === 0) {
+        timeView.startIdx = 0;
+        timeView.endIdx = 0;
+      } else if (timeView.followLatest) {
+        timeView.endIdx = total - 1;
+        timeView.startIdx = Math.max(0, total - graphConfig.xWindow);
+      } else {
+        timeView.endIdx = Math.min(total - 1, Math.max(0, timeView.endIdx));
+        timeView.startIdx = Math.min(timeView.endIdx, Math.max(0, timeView.startIdx));
+      }
+
+      const slice = total > 0 ? records.slice(timeView.startIdx, timeView.endIdx + 1) : [];
+      const labels = slice.map(r => r.timeStr);
+      const visibleChannels = channels.filter(c => c.enabled && c.chartVisible);
+
+      lineCharts.forEach((chart, chartIdx) => {
+        if (!chart) return;
+        if (rebuildScales) {
+          chart.options = buildLineChartOptions(chartIdx);
+        }
+
+        const datasets = [];
+        visibleChannels.forEach(ch => {
+          const yAxisID = graphConfig.multiAxis ? `y${ch.axisIndex % graphConfig.axes.length}` : 'y0';
+          const badgeSuffix = graphConfig.multiAxis ? ` (${AXIS_BADGE_CHARS[ch.axisIndex % graphConfig.axes.length]})` : '';
+
+          // 차트별 데이터 변환:
+          // ① 실시간 원본값 / ② 5구간 이동평균 / ③ 초기값 대비 변화량(Δ)
+          const rawSeries = slice.map((r, sIdx) => {
+            const val = r.values[ch.id];
+            if (val === undefined || Number.isNaN(val)) return null;
+
+            if (chartIdx === 0) {
+              return val;
+            } else if (chartIdx === 1) {
+              // 5구간 이동 평균
+              const globalIdx = timeView.startIdx + sIdx;
+              const winStart = Math.max(0, globalIdx - 4);
+              let sum = 0, cnt = 0;
+              for (let k = winStart; k <= globalIdx; k++) {
+                const v = records[k].values[ch.id];
+                if (v !== undefined && !Number.isNaN(v)) {
+                  sum += v;
+                  cnt++;
+                }
+              }
+              return cnt > 0 ? +(sum / cnt).toFixed(3) : val;
+            } else {
+              // 초기값 대비 변화량 (Δ)
+              const base = records[0] && records[0].values[ch.id] !== undefined ? records[0].values[ch.id] : val;
+              return +(val - base).toFixed(3);
+            }
+          });
+
+          datasets.push({
+            label: `${ch.name}${ch.unit ? ` (${ch.unit})` : ''}${badgeSuffix}`,
+            data: rawSeries,
+            borderColor: ch.color,
+            backgroundColor: ch.color + '22',
+            yAxisID,
+            borderWidth: 2.5,
+            pointRadius: slice.length <= 45 ? 3 : 0,
+            pointHoverRadius: 5,
+            tension: 0.2
+          });
+
+          // 평균선 표시가 켜져 있으면 현재 구간의 평균선을 점선으로 추가
+          if (graphConfig.showMean && rawSeries.length > 0) {
+            const validNums = rawSeries.filter(v => v !== null && !Number.isNaN(v));
+            if (validNums.length > 0) {
+              const meanVal = validNums.reduce((a, b) => a + b, 0) / validNums.length;
+              datasets.push({
+                label: `${ch.name} 평균 (${formatNumber(meanVal)})`,
+                data: new Array(rawSeries.length).fill(+meanVal.toFixed(3)),
+                borderColor: ch.color,
+                borderDash: [7, 5],
+                borderWidth: 1.8,
+                pointRadius: 0,
+                pointHoverRadius: 0,
+                fill: false,
+                yAxisID
+              });
+            }
+          }
+        });
+
+        chart.data.labels = labels;
+        chart.data.datasets = datasets;
+        chart.update('none');
+      });
+
+      renderAllScrubbers();
+      updateScatterChart();
+    }
+
+    // 모든 라인 그래프 ①②③ 아래의 시간 탐색 바 동기화 렌더링
+    function renderAllScrubbers() {
+      const total = records.length;
+      const maxIdx = Math.max(0, total - 1);
+      const start = total > 0 ? timeView.startIdx : 0;
+      const end = total > 0 ? timeView.endIdx : 0;
+      const count = total > 0 ? (end - start + 1) : 0;
+
+      const leftPct = maxIdx > 0 ? (start / maxIdx) * 100 : 0;
+      const rightPct = maxIdx > 0 ? (end / maxIdx) * 100 : 100;
+      const widthPct = Math.max(2, rightPct - leftPct);
+
+      const infoText = total > 0
+        ? `전체 ${total}개 · 표시 ${start + 1}~${end + 1} (${count}개)`
+        : `전체 0개 · 표시 0~0 (0개)`;
+
+      for (let i = 0; i < 3; i++) {
+        const box = document.getElementById(`scrubberBox${i}`);
+        if (!box) continue;
+        box.innerHTML = `
+          <div class="flex-1 dual-range-wrap min-w-[160px]">
+            <div class="dual-range-track"></div>
+            <div class="dual-range-fill" style="left: ${leftPct}%; width: ${widthPct}%;"></div>
+            <input
+              type="range"
+              min="0"
+              max="${maxIdx}"
+              value="${start}"
+              ${total <= 1 ? 'disabled' : ''}
+              oninput="onScrubberChange('start', this.value)"
+              class="dual-range-input"
+              aria-label="시작 구간 탐색"
+            />
+            <input
+              type="range"
+              min="0"
+              max="${maxIdx}"
+              value="${end}"
+              ${total <= 1 ? 'disabled' : ''}
+              oninput="onScrubberChange('end', this.value)"
+              class="dual-range-input"
+              aria-label="종료 구간 탐색"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between sm:justify-end gap-2">
+            <span class="text-base font-bold text-[var(--text-sub)] tabular-nums mr-1">${infoText}</span>
+            <button type="button" onclick="scrubberShowAll()" class="sci-btn py-1 px-2.5 text-base" title="전체 구간 보기">
+              ⊞ 전체
+            </button>
+            <button type="button" onclick="scrubberFollowLatest()" class="sci-btn ${timeView.followLatest ? 'sci-btn-primary' : ''} py-1 px-2.5 text-base" title="최신 데이터 자동 추적">
+              ⏭ 최신
+            </button>
+          </div>
+        `;
+      }
+    }
+
+    function onScrubberChange(handle, rawVal) {
+      const total = records.length;
+      if (total <= 1) return;
+      const val = parseInt(rawVal, 10);
+      timeView.followLatest = false;
+
+      if (handle === 'start') {
+        timeView.startIdx = Math.min(val, timeView.endIdx);
+      } else {
+        timeView.endIdx = Math.max(val, timeView.startIdx);
+      }
+      updateAllCharts(false);
+    }
+
+    function scrubberShowAll() {
+      if (records.length === 0) return;
+      timeView.followLatest = false;
+      timeView.startIdx = 0;
+      timeView.endIdx = records.length - 1;
+      updateAllCharts(false);
+    }
+
+    function scrubberFollowLatest() {
+      timeView.followLatest = true;
+      if (records.length > 0) {
+        timeView.endIdx = records.length - 1;
+        timeView.startIdx = Math.max(0, records.length - graphConfig.xWindow);
+      }
+      updateAllCharts(false);
+    }
+
+    /* =========================================================================
+       10. 라인 그래프 공통 도구: 흰 배경 PNG 저장 / 클립보드 복사 / 전체 확대·축소
+       ========================================================================= */
+    function getWhiteBgChartDataUrl(chartIdx) {
+      const srcCanvas = document.getElementById(`lineChart${chartIdx}`);
+      const tempCanvas = document.createElement('canvas');
+      tempCanvas.width = srcCanvas.width;
+      tempCanvas.height = srcCanvas.height;
+      const tCtx = tempCanvas.getContext('2d');
+      tCtx.fillStyle = '#ffffff';
+      tCtx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
+      tCtx.drawImage(srcCanvas, 0, 0);
+      return tempCanvas;
+    }
+
+    function saveChartPng(chartIdx) {
+      const canvas = getWhiteBgChartDataUrl(chartIdx);
+      const link = document.createElement('a');
+      link.download = `과학실험_라인그래프_${chartIdx + 1}.png`;
+      link.href = canvas.toDataURL('image/png');
+      link.click();
+      showToast(`라인 그래프 ${AXIS_BADGE_CHARS[chartIdx]} 이미지가 저장되었습니다.`, 'ok');
+    }
+
+    async function copyChartPng(chartIdx) {
+      try {
+        const canvas = getWhiteBgChartDataUrl(chartIdx);
+        canvas.toBlob(async (blob) => {
+          if (!blob) return;
+          if (navigator.clipboard && window.ClipboardItem) {
+            await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+            showToast(`라인 그래프 ${AXIS_BADGE_CHARS[chartIdx]} 이미지가 클립보드에 복사되었습니다.`, 'ok');
+          } else {
+            showToast('이 환경에서는 이미지 클립보드 복사가 제한되어 파일로 저장합니다.', 'info');
+            saveChartPng(chartIdx);
+          }
+        }, 'image/png');
+      } catch (e) {
+        console.warn('클립보드 복사 실패:', e);
+        showToast('클립보드 복사 권한이 없어 PNG 파일로 다운로드합니다.', 'info');
+        saveChartPng(chartIdx);
+      }
+    }
+
+    function toggleGraphFullscreen(chartIdx) {
+      const card = document.getElementById(`graphCard${chartIdx}`);
+      const btn = document.getElementById(`btnFullscreen${chartIdx}`);
+      const isFull = card.classList.toggle('graph-fullscreen');
+
+      if (btn) {
+        btn.innerHTML = isFull
+          ? `<span>🗗</span>${chartIdx === 0 ? '<span>축소</span>' : ''}`
+          : `<span>⛶</span>${chartIdx === 0 ? '<span>확대</span>' : ''}`;
+      }
+
+      setTimeout(() => {
+        if (lineCharts[chartIdx]) {
+          lineCharts[chartIdx].resize();
+        }
+      }, 60);
+    }
+
+    /* =========================================================================
+       11. 통계 요약 & 산점도 분석
+       ========================================================================= */
+    function renderStatsTable() {
+      const tbody = document.getElementById('statsTableBody');
+      const enabled = channels.filter(c => c.enabled);
+
+      if (enabled.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="py-6 text-center text-[var(--text-muted)]">표시할 채널이 없습니다.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = enabled.map(ch => {
+        const vals = [];
+        for (let i = 0; i < records.length; i++) {
+          const v = records[i].values[ch.id];
+          if (v !== undefined && !Number.isNaN(v)) vals.push(v);
+        }
+
+        if (vals.length === 0) {
+          return `
+            <tr>
+              <td class="py-2.5 px-3 font-bold flex items-center gap-2">
+                <span class="w-3 h-3 rounded-full" style="background-color: ${ch.color};"></span>
+                <span>${ch.name} ${ch.unit ? `(${ch.unit})` : ''}</span>
+              </td>
+              <td class="py-2.5 px-3 text-right text-[var(--text-muted)]">-</td>
+              <td class="py-2.5 px-3 text-right text-[var(--text-muted)]">-</td>
+              <td class="py-2.5 px-3 text-right text-[var(--text-muted)]">-</td>
+              <td class="py-2.5 px-3 text-right text-[var(--text-muted)]">-</td>
+            </tr>`;
+        }
+
+        const min = Math.min(...vals);
+        const max = Math.max(...vals);
+        const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const variance = vals.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / vals.length;
+        const std = Math.sqrt(variance);
+
+        return `
+          <tr class="hover:bg-slate-50">
+            <td class="py-2.5 px-3 font-bold">
+              <div class="flex items-center gap-2">
+                <span class="w-3 h-3 rounded-full flex-shrink-0" style="background-color: ${ch.color};"></span>
+                <span>${ch.name} ${ch.unit ? `(${ch.unit})` : ''}</span>
+              </div>
+            </td>
+            <td class="py-2.5 px-3 text-right font-semibold">${formatNumber(min)}</td>
+            <td class="py-2.5 px-3 text-right font-semibold">${formatNumber(max)}</td>
+            <td class="py-2.5 px-3 text-right font-bold" style="color: ${ch.color};">${formatNumber(mean)}</td>
+            <td class="py-2.5 px-3 text-right text-[var(--text-sub)]">${formatNumber(std)}</td>
+          </tr>`;
+      }).join('');
+    }
+
+    function updateScatterSelects() {
+      const xSel = document.getElementById('scatterXSelect');
+      const ySel = document.getElementById('scatterYSelect');
+      const prevX = xSel.value;
+      const prevY = ySel.value;
+
+      const enabled = channels.filter(c => c.enabled);
+      const optsHtml = enabled.map(ch => `
+        <option value="${ch.id}">${ch.name}${ch.unit ? ` (${ch.unit})` : ''}</option>
+      `).join('');
+
+      xSel.innerHTML = optsHtml;
+      ySel.innerHTML = optsHtml;
+
+      if (enabled.some(c => String(c.id) === prevX)) {
+        xSel.value = prevX;
+      } else if (enabled.length > 0) {
+        xSel.value = String(enabled[0].id);
+      }
+
+      if (enabled.some(c => String(c.id) === prevY)) {
+        ySel.value = prevY;
+      } else if (enabled.length > 1) {
+        ySel.value = String(enabled[1].id);
+      } else if (enabled.length > 0) {
+        ySel.value = String(enabled[0].id);
+      }
+
+      updateScatterChart();
+    }
+
+    document.getElementById('scatterXSelect').addEventListener('change', updateScatterChart);
+    document.getElementById('scatterYSelect').addEventListener('change', updateScatterChart);
+
+    function updateScatterChart() {
+      if (!scatterChart) return;
+      const xId = parseInt(document.getElementById('scatterXSelect').value, 10);
+      const yId = parseInt(document.getElementById('scatterYSelect').value, 10);
+      const chX = channels[xId];
+      const chY = channels[yId];
+
+      if (!chX || !chY) {
+        scatterChart.data.datasets = [];
+        scatterChart.update('none');
+        return;
+      }
+
+      const points = [];
+      for (let i = 0; i < records.length; i++) {
+        const vx = records[i].values[xId];
+        const vy = records[i].values[yId];
+        if (vx !== undefined && vy !== undefined && !Number.isNaN(vx) && !Number.isNaN(vy)) {
+          points.push({ x: vx, y: vy });
+        }
+      }
+
+      // 피어슨 상관계수 r 계산
+      let rText = '상관계수 r = -';
+      if (points.length >= 2) {
+        const n = points.length;
+        const meanX = points.reduce((s, p) => s + p.x, 0) / n;
+        const meanY = points.reduce((s, p) => s + p.y, 0) / n;
+        let num = 0, denX = 0, denY = 0;
+        for (const p of points) {
+          const dx = p.x - meanX;
+          const dy = p.y - meanY;
+          num += dx * dy;
+          denX += dx * dx;
+          denY += dy * dy;
+        }
+        const den = Math.sqrt(denX * denY);
+        if (den > 0) {
+          rText = `상관계수 r = ${(num / den).toFixed(3)}`;
+        }
+      }
+      document.getElementById('scatterCorrBadge').textContent = rText;
+
+      scatterChart.options.scales.x.title.text = `${chX.name}${chX.unit ? ` (${chX.unit})` : ''}`;
+      scatterChart.options.scales.y.title.text = `${chY.name}${chY.unit ? ` (${chY.unit})` : ''}`;
+
+      scatterChart.data.datasets = [{
+        label: `${chX.name} vs ${chY.name}`,
+        data: points,
+        backgroundColor: chY.color + 'cc',
+        borderColor: chY.color,
+        pointRadius: 5,
+        pointHoverRadius: 7
+      }];
+      scatterChart.update('none');
+    }
+
+    /* =========================================================================
+       12. 데이터 표 (최신 행 위로) & UTF-8 BOM CSV 내보내기
+       ========================================================================= */
+    function renderDataTable() {
+      const thead = document.getElementById('dataTableHead');
+      const tbody = document.getElementById('dataTableBody');
+      const enabled = channels.filter(c => c.enabled);
+
+      thead.innerHTML = `
+        <tr>
+          <th class="py-2.5 px-3 whitespace-nowrap">번호</th>
+          <th class="py-2.5 px-3 whitespace-nowrap">시간</th>
+          ${enabled.map(ch => `
+            <th class="py-2.5 px-3 text-right whitespace-nowrap" style="color: ${ch.color};">
+              ${ch.name}${ch.unit ? ` (${ch.unit})` : ''}
+            </th>
+          `).join('')}
+        </tr>`;
+
+      if (records.length === 0) {
+        tbody.innerHTML = `
+          <tr>
+            <td colspan="${enabled.length + 2}" class="py-8 text-center text-[var(--text-muted)]">
+              아직 측정된 데이터가 없습니다. 장치를 연결하거나 상단의 [데모 모드]를 눌러 보세요.
+            </td>
+          </tr>`;
+        return;
+      }
+
+      // 최신 행이 위로 오도록 역순 렌더링 (성능을 위해 화면 표시는 최근 200행 유지, CSV는 전체 저장)
+      const recentSlice = records.slice(-200).reverse();
+      tbody.innerHTML = recentSlice.map(rec => `
+        <tr class="hover:bg-slate-50">
+          <td class="py-2 px-3 font-semibold text-[var(--text-sub)]">${rec.index}</td>
+          <td class="py-2 px-3 font-semibold text-[var(--text)] whitespace-nowrap">${rec.timeStr}</td>
+          ${enabled.map(ch => {
+            const v = rec.values[ch.id];
+            return `<td class="py-2 px-3 text-right font-semibold">${v !== undefined && !Number.isNaN(v) ? formatNumber(v) : '-'}</td>`;
+          }).join('')}
+        </tr>
+      `).join('');
+    }
+
+    function prependLatestDataRow() {
+      const tbody = document.getElementById('dataTableBody');
+      const enabled = channels.filter(c => c.enabled);
+      if (records.length === 1) {
+        renderDataTable();
+        return;
+      }
+
+      const rec = records[records.length - 1];
+      const tr = document.createElement('tr');
+      tr.className = 'hover:bg-slate-50 bg-blue-50/40';
+      tr.innerHTML = `
+        <td class="py-2 px-3 font-semibold text-[var(--text-sub)]">${rec.index}</td>
+        <td class="py-2 px-3 font-semibold text-[var(--text)] whitespace-nowrap">${rec.timeStr}</td>
+        ${enabled.map(ch => {
+          const v = rec.values[ch.id];
+          return `<td class="py-2 px-3 text-right font-semibold">${v !== undefined && !Number.isNaN(v) ? formatNumber(v) : '-'}</td>`;
+        }).join('')}
+      `;
+
+      if (tbody.firstChild) {
+        tbody.insertBefore(tr, tbody.firstChild);
+      } else {
+        tbody.appendChild(tr);
+      }
+
+      while (tbody.children.length > 200) {
+        tbody.removeChild(tbody.lastChild);
+      }
+    }
+
+    // CSV 다운로드 (UTF-8 BOM 포함으로 엑셀 한글 깨짐 방지)
+    document.getElementById('btnExportCsv').addEventListener('click', () => {
+      if (records.length === 0) {
+        showToast('저장할 측정 데이터가 없습니다.', 'warn');
+        return;
+      }
+      const enabled = channels.filter(c => c.enabled);
+      const headerRow = ['번호', '시간', ...enabled.map(ch => `${ch.name}${ch.unit ? `(${ch.unit})` : ''}`)];
+      const lines = [headerRow.join(',')];
+
+      records.forEach(rec => {
+        const row = [
+          rec.index,
+          `"${rec.timeStr}"`,
+          ...enabled.map(ch => {
+            const v = rec.values[ch.id];
+            return v !== undefined && !Number.isNaN(v) ? v : '';
+          })
+        ];
+        lines.push(row.join(','));
+      });
+
+      const csvContent = '\uFEFF' + lines.join('\r\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+      a.href = url;
+      a.download = `과학실험_데이터_${stamp}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('CSV 파일이 다운로드되었습니다.', 'ok');
+    });
+
+    /* =========================================================================
+       13. 실험 기록/메모 자동 저장 및 헤더 인쇄·이미지·PDF 저장 기능
+       ========================================================================= */
+    const memoTextarea = document.getElementById('experimentMemo');
+    const memoStatus = document.getElementById('memoSaveStatus');
+
+    try {
+      const savedMemo = localStorage.getItem(STORAGE_KEY_MEMO);
+      if (savedMemo !== null) memoTextarea.value = savedMemo;
+    } catch (e) {}
+
+    memoTextarea.addEventListener('input', () => {
+      memoStatus.textContent = '저장 중...';
+      try {
+        localStorage.setItem(STORAGE_KEY_MEMO, memoTextarea.value);
+        memoStatus.textContent = '자동 저장됨';
+      } catch (e) {
+        memoStatus.textContent = '저장 오류';
+      }
+    });
+
+    // [🖨 인쇄] 현재 대시보드 화면 전체 인쇄
+    document.getElementById('btnPrint').addEventListener('click', () => {
+      window.print();
+    });
+
+    // [📄 PDF 저장] 인쇄 대화상자에서 'PDF로 저장' 안내 후 현재 화면 그대로 인쇄 호출
+    document.getElementById('btnSavePdf').addEventListener('click', () => {
+      showToast("인쇄 창이 열리면 대상을 'PDF로 저장'으로 선택해 주세요.", 'info');
+      setTimeout(() => {
+        window.print();
+      }, 350);
+    });
+
+    // [🖼 이미지 저장] 대시보드 화면 전체를 PNG로 캡처 저장 (html2canvas)
+    document.getElementById('btnSaveImage').addEventListener('click', async () => {
+      if (typeof html2canvas === 'undefined') {
+        showToast('이미지 캡처 라이브러리를 불러오지 못했습니다.', 'warn');
+        return;
+      }
+      showToast('대시보드 전체 화면을 이미지로 저장하는 중입니다...', 'info');
+      try {
+        const target = document.body;
+        const canvas = await html2canvas(target, {
+          backgroundColor: '#eef2f7',
+          scale: 2,
+          useCORS: true,
+          ignoreElements: (el) => el.id === 'toastContainer'
+        });
+        const link = document.createElement('a');
+        link.download = '과학실험_대시보드_전체화면.png';
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+        showToast('대시보드 전체 화면 PNG가 저장되었습니다.', 'ok');
+      } catch (e) {
+        console.error('전체 화면 캡처 오류:', e);
+        showToast('이미지 저장 중 오류가 발생했습니다.', 'warn');
+      }
+    });
+
+    /* =========================================================================
+       14. 페이지 초기화 실행
+       ========================================================================= */
+    window.addEventListener('DOMContentLoaded', () => {
+      initCharts();
+      refreshAllChannelBoundViews();
+    });
+  </script>
+</body>
+</html>
